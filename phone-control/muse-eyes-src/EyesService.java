@@ -65,6 +65,9 @@ public class EyesService extends AccessibilityService {
     private long version = 0;           // guarded by lock
     private volatile String lastActivity = null;
     private volatile long lastEventAt = 0;
+    // Notification events (WeChat new-message trigger for the BOT loop):
+    // JSON lines, drained by {"cmd":"notifs"}.
+    private final ArrayDeque<String> notifs = new ArrayDeque<>();
     private ServerSocket server;
     private final Semaphore clientSlots = new Semaphore(4);
 
@@ -88,6 +91,11 @@ public class EyesService extends AccessibilityService {
 
     @Override public void onAccessibilityEvent(AccessibilityEvent event) {
         if (event == null) return;
+        if (event.getEventType()
+                == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) {
+            captureNotif(event);
+            return;
+        }
         if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
                 && event.getClassName() != null) {
             String cls = event.getClassName().toString();
@@ -102,6 +110,57 @@ public class EyesService extends AccessibilityService {
         if (now - lastEventAt < THROTTLE_MS) return;
         lastEventAt = now;
         refresh();
+    }
+
+    private void captureNotif(AccessibilityEvent event) {
+        try {
+            String pkg = event.getPackageName() == null ? ""
+                : event.getPackageName().toString();
+            StringBuilder text = new StringBuilder();
+            for (CharSequence cs : event.getText()) {
+                if (text.length() > 0) text.append(" | ");
+                text.append(cs);
+            }
+            String title = "", body = "";
+            android.os.Parcelable p = event.getParcelableData();
+            if (p instanceof android.app.Notification) {
+                android.os.Bundle ex =
+                    ((android.app.Notification) p).extras;
+                if (ex != null) {
+                    CharSequence t = ex.getCharSequence(
+                        android.app.Notification.EXTRA_TITLE);
+                    CharSequence b = ex.getCharSequence(
+                        android.app.Notification.EXTRA_TEXT);
+                    CharSequence bb = ex.getCharSequence(
+                        android.app.Notification.EXTRA_BIG_TEXT);
+                    if (t != null) title = t.toString();
+                    if (bb != null) body = bb.toString();
+                    else if (b != null) body = b.toString();
+                }
+            }
+            JSONObject o = new JSONObject();
+            o.put("ts", System.currentTimeMillis() / 1000.0);
+            o.put("pkg", pkg);
+            o.put("title", title);
+            o.put("body", body);
+            o.put("text", text.toString());
+            synchronized (notifs) {
+                notifs.addLast(o.toString());
+                while (notifs.size() > 100) notifs.pollFirst();
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private String drainNotifs() {
+        JSONArray arr = new JSONArray();
+        synchronized (notifs) {
+            String s;
+            while ((s = notifs.pollFirst()) != null) {
+                try { arr.put(new JSONObject(s)); }
+                catch (Exception ignored) { }
+            }
+        }
+        return "{\"ok\":true,\"notifs\":" + arr.toString() + "}";
     }
 
     /** Rebuild snapshot from the active window; bump version + wake
@@ -314,6 +373,8 @@ public class EyesService extends AccessibilityService {
                 writeLine(out, doShot(new JSONObject(line)));
             } else if ("gesture".equals(cmd)) {
                 writeLine(out, doGesture(new JSONObject(line)));
+            } else if ("notifs".equals(cmd)) {
+                writeLine(out, drainNotifs());
             } else {
                 writeLine(out, "{\"ok\":false,\"error\":\"unknown cmd\"}");
             }
