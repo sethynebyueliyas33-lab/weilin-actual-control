@@ -8,3 +8,11 @@ eyes-token.txt
 platform-tools/
 *.muse-github-snapshot-sync.json
 .DS_Store
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+cookies*.json
+.venv/
+venv/
