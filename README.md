@@ -14,6 +14,7 @@ weilin-actual-control/
 ├── docs/
 │   ├── tailscale-setup.md     # 尾麟下载/登录/批准/验在线全流程
 │   ├── speed.md               # 速度标准（45s 硬顶）/借鉴项目/实测延迟/错误日志
+│   ├── wechat-bot.md          # 微信 BOT 窗口：小号即 BOT，iLink 桥接入
 │   └── platforms/
 │       ├── windows.md         # Windows 分支（已实测）
 │       ├── android.md         # 安卓分支（已实测，眼睛已装并开）
