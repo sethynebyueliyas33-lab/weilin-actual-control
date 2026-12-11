@@ -6,6 +6,13 @@
 
 本仓库记录 2026-12-11 凌晨一夜的完整构建过程。协作模式贯穿全程：**人提出想法和要求，AI 设计并构建技术，实测验证，错误日志与修复一并留档。** 每个组件按同一条链记录：需求 → 技术设计 → 实现 → 错误日志与修复 → 实测验证。
 
+## 分区导航
+
+- `docs/` 实录与设计：[微信 BOT](docs/wechat-bot.md) · [速度](docs/speed.md) · [尾麟接入](docs/tailscale-setup.md) · 平台分支 `docs/platforms/`
+- `skills/` 可直接装的技能：phone-control / pc-control / wechat-bot / weilin-guard，各一份 SKILL.md
+- `manuals/` 手册：[部署](manuals/deploy.md) · [保活](manuals/keepalive.md) · [故障排查](manuals/troubleshooting.md) · [坐标与触点](manuals/coordinates-touch.md)
+- `pc-control/` `phone-control/` 控制工具本体与源码
+
 ## 目录结构
 
 ```
