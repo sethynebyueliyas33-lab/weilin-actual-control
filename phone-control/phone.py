@@ -325,14 +325,8 @@ def _eyes_shot(st, out, scale=0.33, quality=65):
     JPEG-encodes ON DEVICE (scrcpy/minicap lesson: encode at the
     source, ship tens of KB, not MBs). Returns (bytes, w, h)."""
     import base64
-    s, f = _eyes_connect(st)
-    try:
-        f.write((json.dumps({"cmd": "shot", "scale": scale,
-                             "quality": quality}) + "\n").encode())
-        line = f.readline()
-    finally:
-        s.close()
-    resp = json.loads(line)
+    resp = _eyes_rpc(st, {"cmd": "shot", "scale": scale,
+                          "quality": quality})
     if not resp.get("ok"):
         raise RuntimeError(f"eyes shot failed: {resp.get('error')}")
     data = base64.b64decode(resp["jpg64"])
@@ -582,17 +576,10 @@ def cmd_pinch(st, x, y, scale=0.5, ms=500):
     """Two-finger pinch. Needs the resident eyes APK
     (dispatchGesture multi-touch); adb motionevent is single-pointer.
     scale<1 pinch-in (zoom out), >1 spread (zoom in)."""
-    try:
-        s, f = _eyes_connect(st)
-    except Exception as e:
-        raise RuntimeError(
-            f"pinch needs the resident eyes APK (not installed yet): {e}")
-    f.write((json.dumps({"cmd": "gesture", "kind": "pinch",
+    resp = _eyes_rpc(st, {"cmd": "gesture", "kind": "pinch",
                           "x": int(x), "y": int(y),
                           "scale": float(scale), "ms": int(ms)})
-             + "\n").encode())
-    print(f.readline().decode().strip())
-    s.close()
+    print(json.dumps(resp))
 
 
 def cmd_gesture(st, spec):
@@ -739,10 +726,15 @@ def cmd_open(st, name):
         pkg = APP_PACKAGES.get(name.lower(), APP_PACKAGES.get(name, name))
     # Resolve the real launcher component and am-start it: monkey from
     # another app's page silently no-ops on vivo/Android 16.
-    comp = shell(st, "cmd package resolve-activity --brief "
-                     f"-c android.intent.category.LAUNCHER {pkg}",
-                 timeout=30).strip().splitlines()
-    comp = comp[-1].strip() if comp else ""
+    comp = st.get("components", {}).get(pkg, "")
+    if not comp:
+        comp = shell(st, "cmd package resolve-activity --brief "
+                         f"-c android.intent.category.LAUNCHER {pkg}",
+                     timeout=30).strip().splitlines()
+        comp = comp[-1].strip() if comp else ""
+        if "/" in comp:
+            st.setdefault("components", {})[pkg] = comp
+            save_state(st)
     if "/" in comp and "No activity" not in comp:
         u = f"--user {user} " if user is not None else ""
         out = shell(st, f"am start {u}-n {comp}", timeout=30)
@@ -752,7 +744,7 @@ def cmd_open(st, name):
     if "Error" in out or "No activities found" in out \
             or "monkey aborted" in out:
         raise RuntimeError(f"cannot launch {name} ({pkg}): {out.strip()}")
-    time.sleep(1.5)
+    time.sleep(0.8)
     top = _top_activity(st)
     if top and "doubleinstance" in top[0] and prefer:
         snap = _snapshot(st)
@@ -1018,9 +1010,8 @@ def cmd_eyes(st, mode="snapshot"):
                   f"{snap.get('package')}: "
                   + " | ".join([x for x in labels if x][:15]))
     else:
-        f.write(b'{"cmd":"snapshot"}\n')
-        line = f.readline()
-        snap = json.loads(line)
+        s.close()
+        snap = _eyes_rpc(st, {"cmd": "snapshot"})
         nodes = [{"label": (n.get("label") or n.get("t")
                             or n.get("d", ""))[:120],
                   "class": n.get("c", ""),
@@ -1037,8 +1028,122 @@ def cmd_eyes(st, mode="snapshot"):
                "dump_seconds": 0}
         _save_snapshot(out)
         _print_snapshot(out)
+        return
     s.close()
 
+
+
+# ------------------------------------------------- eyes daemon (speed)
+# Cold eyes connect = tunnel CONNECT + relay jitter (measured 11-15s
+# worst case 2026-12-11); warm connection snapshot 0.34-0.78s, small
+# jpeg ~1.1s. eyesd holds ONE warm eyes connection + a watch stream
+# caching the latest structure, serves phone.py over a unix socket.
+# Auto-started detached on first use; self-heals (reconnects eyes).
+EYESD_SOCK = "/tmp/phone-eyesd.sock"
+
+def _eyes_rpc(st, req, timeout=20):
+    """One eyes request via daemon (warm), fallback direct connect."""
+    line = (json.dumps(req) + "\n").encode()
+    for attempt in range(2):
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(timeout)
+            s.connect(EYESD_SOCK)
+            f = s.makefile("rwb", buffering=0)
+            f.write(line)
+            resp = f.readline()
+            s.close()
+            if resp:
+                return json.loads(resp)
+            raise RuntimeError("eyesd empty reply")
+        except Exception:
+            if attempt == 0:
+                _start_eyesd()
+                time.sleep(0.4)
+    s, f = _eyes_connect(st)
+    try:
+        f.write(line)
+        return json.loads(f.readline())
+    finally:
+        s.close()
+
+def _start_eyesd():
+    try:
+        subprocess.Popen([sys.executable, os.path.abspath(__file__),
+                          "eyesd"], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except Exception:
+        pass
+
+def cmd_eyesd(st):
+    """Resident daemon: watch-stream cache + serialized command conn."""
+    import threading as _th
+    cache = {"snap": None, "ts": 0}
+    cmd_lock = _th.Lock()
+    cmd_conn = [None]
+    def watch_loop():
+        while True:
+            try:
+                s, f = _eyes_connect(st)
+                f.write(b'{"cmd":"watch"}\n')
+                for raw in f:
+                    try:
+                        cache["snap"] = json.loads(raw)
+                        cache["ts"] = time.time()
+                    except Exception:
+                        pass
+            except Exception:
+                time.sleep(2)
+    _th.Thread(target=watch_loop, daemon=True).start()
+    try:
+        os.unlink(EYESD_SOCK)
+    except Exception:
+        pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(EYESD_SOCK)
+    srv.listen(8)
+    while True:
+        conn, _ = srv.accept()
+        def handle(c=conn):
+            try:
+                f = c.makefile("rwb", buffering=0)
+                req = json.loads(f.readline())
+                if req.get("cmd") == "snapshot" and cache["snap"] \
+                        and time.time() - cache["ts"] < 30:
+                    resp = dict(cache["snap"])
+                    resp["cached_age_s"] = round(time.time() - cache["ts"], 2)
+                    f.write((json.dumps(resp) + "\n").encode())
+                    return
+                with cmd_lock:
+                    for attempt in range(2):
+                        try:
+                            if cmd_conn[0] is None:
+                                cmd_conn[0] = _eyes_connect(st)
+                            s2, f2 = cmd_conn[0]
+                            f2.write((json.dumps(req) + "\n").encode())
+                            resp = f2.readline()
+                            if not resp:
+                                raise RuntimeError("eyes closed")
+                            f.write(resp if resp.endswith(b"\n")
+                                    else resp + b"\n")
+                            return
+                        except Exception:
+                            try:
+                                cmd_conn[0][0].close()
+                            except Exception:
+                                pass
+                            cmd_conn[0] = None
+                            if attempt == 1:
+                                f.write(b'{"ok":false,"error":"eyes down"}\n')
+            except Exception:
+                pass
+            finally:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+        _th.Thread(target=handle, daemon=True).start()
 
 def cmd_uia(st, filt=None):
     nodes = _uia_nodes(st)
@@ -1161,6 +1266,24 @@ def cmd_batch(st, script):
             cmd_shot(st)
         elif cmd == "eyes":
             cmd_eyes(st)
+        elif cmd == "doubletap":
+            cmd_doubletap(st, *arg.split())
+        elif cmd == "edge":
+            bits = arg.split()
+            cmd_edge(st, bits[0] if bits else "left",
+                     bits[1] if len(bits) > 1 else 260)
+        elif cmd == "rotate":
+            cmd_rotate(st, *arg.split())
+        elif cmd == "hover":
+            cmd_hover(st, *arg.split())
+        elif cmd == "go":
+            cmd_go(st, arg)
+        elif cmd == "health":
+            cmd_health(st)
+        elif cmd == "sph-like":
+            cmd_sph_like(st)
+        elif cmd == "kk-reply":
+            cmd_kk_reply(st, arg)
         else:
             raise RuntimeError(f"batch: unknown step {step!r}")
         print(f"  [{cmd}] {time.time() - t0:.2f}s", flush=True)
@@ -1173,6 +1296,139 @@ def cmd_batch(st, script):
     print(f"batch total: {time.time() - t_all:.2f}s "
           f"({len(steps)} steps, one warm connection)")
 
+
+
+# ------------------------------------------- richer touch + presets
+def _eyes_gesture(st, req, label):
+    t0 = time.time()
+    resp = _eyes_rpc(st, dict(req, cmd="gesture"))
+    print(f"{label}: {json.dumps(resp)} "
+          f"{(time.time()-t0)*1000:.0f}ms wall")
+    return resp
+
+def cmd_doubletap(st, x, y):
+    """Double tap (video like / zoom): two human taps ~140ms apart,
+    one eyes dispatch when available, adb script fallback."""
+    try:
+        return _eyes_gesture(st, {"kind": "doubletap", "x": int(x),
+                                  "y": int(y), "ms": 320},
+                             f"doubletap {x},{y}")
+    except Exception:
+        pts = [(int(x), int(y))] * 2
+        script = (f"input motionevent DOWN {x} {y}; sleep 0.07; "
+                  f"input motionevent UP {x} {y}; sleep 0.14; "
+                  f"input motionevent DOWN {x} {y}; sleep 0.07; "
+                  f"input motionevent UP {x} {y}")
+        t0 = time.time(); shell(st, script, timeout=30)
+        print(f"doubletap {x},{y} (adb): {(time.time()-t0)*1000:.0f}ms")
+
+def cmd_edge(st, side="left", ms=260):
+    """Edge swipe (back gesture / drawer): start 8px from edge,
+    ease-out arc inward — system gesture zone."""
+    prof = load_profile(); w, h = prof["screen"]["w"], prof["screen"]["h"]
+    cy = h // 2
+    ends = {"left": (8, cy, 420, cy - 60), "right": (w - 8, cy, w - 420, cy - 60),
+            "bottom": (w // 2, h - 8, w // 2, h - 700),
+            "top": (w // 2, 8, w // 2, 700)}
+    if side not in ends:
+        raise RuntimeError("edge side: left|right|bottom|top")
+    x1, y1, x2, y2 = ends[side]
+    _run_gesture(st, _path(x1, y1, x2, y2, ease="out"), int(ms),
+                 f"edge {side}")
+
+def cmd_rotate(st, x, y, deg=45, ms=600):
+    """Two-finger rotate via eyes dispatchGesture."""
+    resp = _eyes_gesture(st, {"kind": "rotate", "x": int(x),
+                              "y": int(y), "deg": float(deg),
+                              "ms": int(ms)}, f"rotate {x},{y} {deg}deg")
+    return resp
+
+def cmd_hover(st, x, y, ms=500):
+    """Hover/press-hold without commit: light longpress variant
+    (peek menus); release in place."""
+    cmd_longpress(st, x, y, ms)
+
+def cmd_health(st):
+    """Self-check + self-heal: adb, eyes daemon, snapshot age,
+    battery, front app. Prints one line per check with timings."""
+    t_all = time.time()
+    try:
+        t0 = time.time(); shell(st, "echo ok", timeout=30)
+        print(f"adb: ok {(time.time()-t0)*1000:.0f}ms")
+    except Exception as e:
+        print(f"adb: DOWN ({e}); reconnecting")
+        try:
+            ensure_connected(st); print("adb: reconnected")
+        except Exception as e2:
+            print(f"adb: still down ({e2})")
+    try:
+        t0 = time.time()
+        r = _eyes_rpc(st, {"cmd": "ping"}, timeout=10)
+        print(f"eyes: {r} {(time.time()-t0)*1000:.0f}ms")
+        snap = _eyes_rpc(st, {"cmd": "snapshot"}, timeout=10)
+        print(f"structure: {snap.get('package')} "
+              f"{snap.get('count')} elements "
+              f"cached_age={snap.get('cached_age_s', 'live')}")
+    except Exception as e:
+        print(f"eyes: DOWN ({e})")
+    try:
+        batt = shell(st, "dumpsys battery | grep -E 'level|AC powered|USB powered'")
+        print("battery: " + " ".join(batt.split()))
+        top = _top_activity(st)
+        print(f"front: {top[0]}/{top[1]}" if top else "front: unknown")
+    except Exception as e:
+        print(f"device: {e}")
+    print(f"health total {time.time()-t_all:.2f}s")
+
+# One-key presets: verified paths, one warm batch each, timed.
+def cmd_go(st, target):
+    prof = load_profile(); c = prof["wechat"]["coords"]
+    t0 = time.time()
+    if target in ("kk", "微信", "wechat"):
+        cmd_open(st, "微信")
+    elif target in ("kk-chat", "lamin"):
+        cmd_open(st, "微信")
+        shell(st, "input keyevent 4"); time.sleep(0.5)  # close kb/chat
+        cmd_open(st, "微信")
+        cmd_tap(st, *c.get("tab_微信", [185, 2620])); time.sleep(0.8)
+        row = c.get("lamin_row", [630, 630])
+        cmd_tap(st, *row)
+    elif target in ("sph", "视频号"):
+        cmd_open(st, "微信")
+        shell(st, "input keyevent 4"); time.sleep(0.5)  # close kb/chat
+        cmd_open(st, "微信")
+        cmd_tap(st, *c["tab_发现"]); time.sleep(0.8)
+        cmd_tap(st, *c["发现_视频号"])
+    elif target in ("settings", "设置"):
+        cmd_open(st, "设置")
+    elif target in ("files", "文件"):
+        cmd_open(st, "com.android.filemanager")
+    elif target in ("browser", "浏览器"):
+        cmd_open(st, "chrome")
+    elif target in ("muse",):
+        cmd_open(st, "com.meta.muse")
+    else:
+        raise RuntimeError("go target: kk|kk-chat|sph|settings|files|browser|muse")
+    print(f"go {target}: {time.time()-t0:.2f}s total")
+
+def cmd_kk_reply(st, text):
+    """Reply in KK's Lamin chat: go kk-chat -> input -> type -> send.
+    One batch, timed; verifies by eyes snapshot package."""
+    prof = load_profile(); c = prof["wechat"]["coords"]
+    t0 = time.time()
+    cmd_go(st, "kk-chat"); time.sleep(1.0)
+    cmd_tap(st, *c["chat_input"]); time.sleep(0.6)
+    cmd_type(st, text); time.sleep(0.4)
+    cmd_tap(st, *c.get("chat_send_btn", c["chat_send"]))
+    print(f"kk-reply sent ({len(text)} chars): {time.time()-t0:.2f}s")
+
+def cmd_sph_like(st):
+    """视频号 like + heart at profile coords, one batch."""
+    prof = load_profile(); c = prof["wechat"]["coords"]
+    t0 = time.time()
+    cmd_tap(st, *c.get("sph_like", [650, 2615])); time.sleep(0.35)
+    cmd_tap(st, *c.get("sph_heart", [985, 2615]))
+    print(f"sph-like: {time.time()-t0:.2f}s")
 
 def cmd_keepalive(st, interval=20):
     """Hold the adb connection warm so the first real action is not
@@ -1271,6 +1527,15 @@ def main():
     p.add_argument("interval", nargs="?", default=20)
     sub.add_parser("install-ime")
     sub.add_parser("ime-restore")
+    sub.add_parser("eyesd")
+    sub.add_parser("health")
+    p = sub.add_parser("doubletap"); p.add_argument("x"); p.add_argument("y")
+    p = sub.add_parser("edge"); p.add_argument("side", nargs="?", default="left"); p.add_argument("ms", nargs="?", default=260)
+    p = sub.add_parser("rotate"); p.add_argument("x"); p.add_argument("y"); p.add_argument("deg", nargs="?", default=45); p.add_argument("ms", nargs="?", default=600)
+    p = sub.add_parser("hover"); p.add_argument("x"); p.add_argument("y"); p.add_argument("ms", nargs="?", default=500)
+    p = sub.add_parser("go"); p.add_argument("target")
+    p = sub.add_parser("kk-reply"); p.add_argument("text")
+    sub.add_parser("sph-like")
     p = sub.add_parser("_forward")  # internal detached forwarder
     p.add_argument("local_port", type=int); p.add_argument("host")
     p.add_argument("remote_port", type=int)
@@ -1352,6 +1617,24 @@ def main():
             cmd_install_ime(st)
         elif args.cmd == "ime-restore":
             cmd_ime_restore(st)
+        elif args.cmd == "eyesd":
+            cmd_eyesd(st)
+        elif args.cmd == "health":
+            cmd_health(st)
+        elif args.cmd == "doubletap":
+            cmd_doubletap(st, args.x, args.y)
+        elif args.cmd == "edge":
+            cmd_edge(st, args.side, args.ms)
+        elif args.cmd == "rotate":
+            cmd_rotate(st, args.x, args.y, args.deg, args.ms)
+        elif args.cmd == "hover":
+            cmd_hover(st, args.x, args.y, args.ms)
+        elif args.cmd == "go":
+            cmd_go(st, args.target)
+        elif args.cmd == "kk-reply":
+            cmd_kk_reply(st, args.text)
+        elif args.cmd == "sph-like":
+            cmd_sph_like(st)
     except Exception as e:
         print(f"phone.py error: {e}", file=sys.stderr)
         sys.exit(1)

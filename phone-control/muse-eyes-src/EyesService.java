@@ -67,7 +67,26 @@ public class EyesService extends AccessibilityService {
     private volatile long lastEventAt = 0;
     // Notification events (WeChat new-message trigger for the BOT loop):
     // JSON lines, drained by {"cmd":"notifs"}.
-    private final ArrayDeque<String> notifs = new ArrayDeque<>();
+    static final ArrayDeque<String> notifs = new ArrayDeque<>();
+
+    /** Shared queue entry for NotifListener (NotificationListenerService). */
+    static void addNotif(String pkg, String title, String body,
+                         String text, int userId) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("ts", System.currentTimeMillis() / 1000.0);
+            o.put("pkg", pkg);
+            o.put("title", title);
+            o.put("body", body);
+            o.put("text", text);
+            o.put("user", userId);
+            o.put("src", "nls");
+            synchronized (notifs) {
+                notifs.addLast(o.toString());
+                while (notifs.size() > 100) notifs.pollFirst();
+            }
+        } catch (Exception ignored) { }
+    }
     private ServerSocket server;
     private final Semaphore clientSlots = new Semaphore(4);
 
@@ -453,6 +472,26 @@ public class EyesService extends AccessibilityService {
                               (float) req.optDouble("y1"),
                               (float) req.optDouble("x2"),
                               (float) req.optDouble("y2")), 0, ms));
+            } else if ("doubletap".equals(kind)) {
+                float x = (float) req.optDouble("x"), y = (float) req.optDouble("y");
+                Path p = new Path(); p.moveTo(x, y); p.lineTo(x + 1, y + 1);
+                b.addStroke(new GestureDescription.StrokeDescription(p, 0, 70));
+                Path p2 = new Path(); p2.moveTo(x, y); p2.lineTo(x + 1, y + 1);
+                b.addStroke(new GestureDescription.StrokeDescription(p2, 210, 70));
+            } else if ("rotate".equals(kind)) {
+                float x = (float) req.optDouble("x"), y = (float) req.optDouble("y");
+                double deg = Math.toRadians(req.optDouble("deg", 45));
+                float r = 300f;
+                for (int sgn = -1; sgn <= 1; sgn += 2) {
+                    Path p = new Path();
+                    for (int i = 0; i <= 10; i++) {
+                        double a = deg * i / 10.0;
+                        float px = x + sgn * (float) (r * Math.cos(a));
+                        float py = y + sgn * (float) (r * Math.sin(a));
+                        if (i == 0) p.moveTo(px, py); else p.lineTo(px, py);
+                    }
+                    b.addStroke(new GestureDescription.StrokeDescription(p, 0, ms));
+                }
             } else if ("pinch".equals(kind)) {
                 float x = (float) req.optDouble("x"), y = (float) req.optDouble("y");
                 double scale = req.optDouble("scale", 0.5);
