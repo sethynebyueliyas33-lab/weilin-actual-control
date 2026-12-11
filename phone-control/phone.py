@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""phone.py — one-command control of the owner's Android phone (vivo <android-phone>,
+"""phone.py — one-command control of Thornton's Android phone (vivo v2301a,
 WeChat small account), mirroring pc.py's interface.
 
 Channel: phone is on his tailnet (<phone-tailnet-ip>). The VM reaches the
@@ -8,7 +8,7 @@ ADB cannot use an HTTP proxy, so phone.py runs a tiny local TCP
 forwarder: adb connects to 127.0.0.1:<localport>, the forwarder relays
 through the tunnel proxy to the phone's wireless-debugging port.
 
-Pairing (once): the owner enables Developer options + Wireless debugging
+Pairing (once): Thornton enables Developer options + Wireless debugging
 on the phone, taps "Pair device with pairing code", and gives the
 6-digit code + pairing port shown. Then:
     phone.py pair <port> <code>       # or pair <ip:port> <code>
@@ -22,11 +22,11 @@ Chinese typing: `input text` cannot do Chinese. Routes, in order:
 1. ADBKeyboard IME if installed (broadcast ADB_INPUT_TEXT) — preferred.
 2. ASCII-only fallback via `input text`.
 `phone.py install-ime` downloads + installs ADBKeyboard and enables it
-— ONLY run that after the owner agrees in chat (it changes his keyboard;
+— ONLY run that after Thornton agrees in chat (it changes his keyboard;
 switch back with `phone.py ime-restore`).
 
 Standing rules (same as pc-control): background work on his phone stays
-silent; never mention terminal mechanics to the owner in reports, just
+silent; never mention terminal mechanics to Thornton in reports, just
 results; sending messages as him only when he asked.
 """
 import argparse
@@ -44,7 +44,7 @@ import xml.etree.ElementTree as ET
 HERE = os.path.dirname(os.path.abspath(__file__))
 ADB = os.path.join(HERE, "platform-tools", "adb")
 STATE_PATH = os.path.join(HERE, "state.json")
-DEFAULT_PHONE_IP = "<phone-tailnet-ip>"          # <android-phone> on his tailnet
+DEFAULT_PHONE_IP = "<phone-tailnet-ip>"          # v2301a on his tailnet
 LOCAL_CONNECT_PORT = 15555
 LOCAL_PAIR_PORT = 15556
 
@@ -71,6 +71,14 @@ KEYCODES = {
 
 
 # ---------------------------------------------------------------- state
+# SPEED IS THE FIRST STANDARD (Thornton 2026-12-11): command ->
+# landed <= 45s hard cap, routine target seconds. Every path below
+# is chosen for latency: resident eyes structure first, on-device
+# encoded small JPEG for video surfaces, batched warm connection,
+# never full-res PNG over the relay (~40s measured).
+SPEED_BUDGET_S = 45.0
+
+
 def load_state():
     st = {"phone_ip": DEFAULT_PHONE_IP, "connect_port": None,
           "paired": False, "prev_ime": None}
@@ -312,10 +320,43 @@ def cmd_status(st):
     print("battery:\n" + batt.strip())
 
 
-def cmd_shot(st, out=None, jpg=False):
-    """Screenshot is the FALLBACK eye (tree is primary). Default output
-    is ONE rolling file overwritten every time — never accumulates.
-    --jpg downscales to half size JPEG (~5-10x smaller)."""
+def _eyes_shot(st, out, scale=0.33, quality=65):
+    """Fast fallback eye: resident agent captures, downscales and
+    JPEG-encodes ON DEVICE (scrcpy/minicap lesson: encode at the
+    source, ship tens of KB, not MBs). Returns (bytes, w, h)."""
+    import base64
+    s, f = _eyes_connect(st)
+    try:
+        f.write((json.dumps({"cmd": "shot", "scale": scale,
+                             "quality": quality}) + "\n").encode())
+        line = f.readline()
+    finally:
+        s.close()
+    resp = json.loads(line)
+    if not resp.get("ok"):
+        raise RuntimeError(f"eyes shot failed: {resp.get('error')}")
+    data = base64.b64decode(resp["jpg64"])
+    with open(out, "wb") as fh:
+        fh.write(data)
+    return len(data), resp.get("w"), resp.get("h")
+
+
+def cmd_shot(st, out=None, jpg=False, full=False, scale=0.33):
+    """Screenshot = FALLBACK eye only (structure is primary; video
+    surfaces return 0 structure elements, that is when this runs).
+    Default: eyes agent on-device small JPEG. --full: legacy
+    full-res PNG via screencap (measured ~40s on relay — avoid).
+    One rolling file, overwritten, never accumulates."""
+    t0 = time.time()
+    if not full:
+        out = out or "/tmp/phone-eye.jpg"
+        try:
+            n, w, h = _eyes_shot(st, out, scale=float(scale))
+            print(f"shot: {out} {n} bytes {w}x{h} eyes-jpeg "
+                  f"{time.time() - t0:.2f}s (rolling file)")
+            return
+        except Exception as e:
+            print(f"eyes shot unavailable ({e}); screencap fallback")
     s = ensure_connected(st)
     png = None
     try:
@@ -327,7 +368,6 @@ def cmd_shot(st, out=None, jpg=False):
     except Exception:
         png = None
     if not png:
-        # fallback: capture to file on phone, pull it
         shell(st, "screencap -p /sdcard/muse-eye.png", timeout=30)
         tmp = "/tmp/phone-eye-pull.png"
         adb("-s", s, "pull", "/sdcard/muse-eye.png", tmp, timeout=60)
@@ -337,21 +377,40 @@ def cmd_shot(st, out=None, jpg=False):
     if not png.startswith(b"\x89PNG"):
         raise RuntimeError("screencap did not return a PNG "
                            "(screen off/locked?)")
-    if jpg:
+    if jpg or not full:
         import io
         from PIL import Image
         im = Image.open(io.BytesIO(png)).convert("RGB")
-        im = im.resize((im.width // 2, im.height // 2))
+        im = im.resize((im.width // 3, im.height // 3))
         buf = io.BytesIO()
-        im.save(buf, "JPEG", quality=70)
+        im.save(buf, "JPEG", quality=65)
         data = buf.getvalue()
         out = out or "/tmp/phone-eye.jpg"
     else:
         data = png
         out = out or "/tmp/phone-eye.png"
-    with open(out, "wb") as f:   # rolling: same path, overwritten
+    with open(out, "wb") as f:
         f.write(data)
-    print(f"shot: {out} {len(data)} bytes (rolling file, overwritten)")
+    print(f"shot: {out} {len(data)} bytes "
+          f"{time.time() - t0:.2f}s (rolling file, overwritten)")
+
+
+def cmd_record(st, seconds=10, out=None):
+    """Record the screen (video-surface 实录）: on-device H.264 via
+    screenrecord at reduced size/bitrate, then pull the small MP4.
+    Eyes structure cannot see inside a video surface (0 elements);
+    this is the recording path for playback."""
+    seconds = max(1, min(120, int(seconds)))
+    out = out or "/tmp/phone-record.mp4"
+    remote = "/sdcard/muse-record.mp4"
+    t0 = time.time()
+    shell(st, f"screenrecord --size 720x1600 --bit-rate 2000000 "
+              f"--time-limit {seconds} {remote}", timeout=seconds + 30)
+    s = ensure_connected(st)
+    adb("-s", s, "pull", remote, out, timeout=120)
+    shell(st, f"rm -f {remote}")
+    print(f"record: {out} {os.path.getsize(out)} bytes "
+          f"({seconds}s clip, {time.time() - t0:.2f}s total)")
 
 
 def cmd_click(st, x, y):
@@ -359,9 +418,240 @@ def cmd_click(st, x, y):
     print(f"clicked {x} {y}")
 
 
+# ------------------------------------------------- touch-point gestures
+# Human-hand feel: paths are generated with a velocity curve (ease),
+# slight perpendicular jitter, and non-uniform point spacing, then
+# compiled into ONE on-device script of `input motionevent` calls —
+# one tunnel round trip per gesture, execution timing on the phone.
+# `input swipe` alone is linear/robotic; sendevent needs root (denied
+# on this ROM); the resident eyes APK adds dispatchGesture (true
+# multi-touch/pinch) once installed — see EYES-APK.md.
+PROFILE_PATH = os.path.join(HERE, "profile.json")
+DEFAULT_PROFILE = {
+    "device": "vivo V2301A (v2301a), Android 16",
+    "screen": {"w": 1260, "h": 2800, "density": 560},
+    "users": {"0": "机主", "666": "XSpace", "999": "应用分身"},
+    "wechat": {
+        "package": "com.tencent.mm",
+        "main_user": 0, "clone_user": 999,
+        "clone_label": "Ⅱ·微信", "main_label": "微信",
+        "coords": {
+            "tab_微信": [185, 2620], "tab_通讯录": [475, 2620],
+            "tab_发现": [785, 2620], "tab_我": [1100, 2620],
+            "发现_视频号": [630, 560], "chat_input": [565, 2615],
+            "chat_send": [1150, 2615], "chat_back": [70, 190],
+        },
+    },
+    "speed": {"budget_s": 45, "standard": "speed first; command->landed <=45s hard cap, routine seconds",
+              "vision": "eyes structure default; small on-device jpeg only for video surfaces; never full PNG on relay",
+              "wechat_default": "微信2 clone user 999, never chooser"},
+    "ime_restore": "com.tencent.wetype/.plugin.hld.WxHldService",
+    "gesture": {"jitter_px": 3, "points": 14},
+}
+
+
+def load_profile():
+    prof = json.loads(json.dumps(DEFAULT_PROFILE))
+    try:
+        with open(PROFILE_PATH) as f:
+            saved = json.load(f)
+        for k, v in saved.items():
+            if isinstance(v, dict) and isinstance(prof.get(k), dict):
+                prof[k].update(v)
+            else:
+                prof[k] = v
+    except Exception:
+        pass
+    return prof
+
+
+def _ease(t, kind):
+    if kind == "out":        # fast start, soft landing (flick/scroll)
+        return 1 - (1 - t) ** 3
+    if kind == "inout":      # slow-fast-slow (drag)
+        return t * t * (3 - 2 * t)
+    if kind == "in":         # accelerating (fling release)
+        return t * t
+    return t
+
+
+def _gesture_script(points, total_ms):
+    """points: [(x,y),...] -> one shell script. Sleeps spread the
+    remaining time between MOVE calls (~15ms device cost each)."""
+    n = len(points)
+    sleep_s = max(0.0, (total_ms / 1000.0 - n * 0.05) / max(1, n - 1))
+    parts = [f"input motionevent DOWN {points[0][0]} {points[0][1]}"]
+    for x, y in points[1:-1]:
+        if sleep_s >= 0.004:
+            parts.append(f"sleep {sleep_s:.3f}")
+        parts.append(f"input motionevent MOVE {x} {y}")
+    if sleep_s >= 0.004:
+        parts.append(f"sleep {sleep_s:.3f}")
+    parts.append(f"input motionevent UP {points[-1][0]} {points[-1][1]}")
+    return "; ".join(parts)
+
+
+def _path(x1, y1, x2, y2, ease="out", jitter=None, points=None, seed=None):
+    import math
+    import random
+    prof = load_profile()["gesture"]
+    jitter = prof["jitter_px"] if jitter is None else jitter
+    points = prof["points"] if points is None else points
+    rng = random.Random(seed)
+    dx, dy = x2 - x1, y2 - y1
+    dist = math.hypot(dx, dy) or 1
+    px, py = -dy / dist, dx / dist          # perpendicular unit
+    phase = rng.uniform(0, 6.28)
+    out = []
+    for i in range(points):
+        t = i / (points - 1)
+        e = _ease(t, ease)
+        # hand wobble: smooth sine across the stroke, zero at both ends
+        wob = jitter * math.sin(phase + t * 5.0) * math.sin(t * math.pi)
+        out.append((round(x1 + dx * e + px * wob),
+                    round(y1 + dy * e + py * wob)))
+    out[0] = (int(x1), int(y1))
+    out[-1] = (int(x2), int(y2))
+    return out
+
+
+def _run_gesture(st, points, total_ms, label):
+    t0 = time.time()
+    shell(st, _gesture_script(points, total_ms), timeout=30)
+    print(f"{label}: {len(points)} touch points, "
+          f"{(time.time() - t0) * 1000:.0f}ms wall (incl. route RTT)")
+
+
+def cmd_tap(st, x, y):
+    """Human tap: tiny press duration + 1-2px landing jitter."""
+    import random
+    jx = int(x) + random.randint(-2, 2)
+    jy = int(y) + random.randint(-2, 2)
+    _run_gesture(st, [(jx, jy), (jx, jy)], 90, f"tap {x},{y}")
+
+
+def cmd_flick(st, direction="up", distance=900, ms=280):
+    """Feed scroll like a thumb: ease-out, slight arc. direction =
+    finger travel: up = next video / scroll down content."""
+    prof = load_profile()
+    w, h = prof["screen"]["w"], prof["screen"]["h"]
+    cx, cy = w // 2, h // 2
+    d = int(distance)
+    ends = {"up": (cx, cy + d // 2, cx, cy - d // 2),
+            "down": (cx, cy - d // 2, cx, cy + d // 2),
+            "left": (cx + d // 2, cy, cx - d // 2, cy),
+            "right": (cx - d // 2, cy, cx + d // 2, cy)}
+    if direction not in ends:
+        raise RuntimeError("flick direction: up|down|left|right")
+    x1, y1, x2, y2 = ends[direction]
+    _run_gesture(st, _path(x1, y1, x2, y2, ease="out"), int(ms),
+                 f"flick {direction} {d}px")
+
+
+def cmd_fling(st, x1, y1, x2, y2, ms=180):
+    """Fast accelerating throw; content keeps momentum after release."""
+    _run_gesture(st, _path(int(x1), int(y1), int(x2), int(y2),
+                           ease="in", points=12), int(ms),
+                 f"fling {x1},{y1}->{x2},{y2}")
+
+
+def cmd_longpress(st, x, y, ms=600):
+    pts = _path(int(x), int(y), int(x), int(y), jitter=1, points=6)
+    _run_gesture(st, pts, int(ms), f"longpress {x},{y} {ms}ms")
+
+
+def cmd_drag(st, x1, y1, x2, y2, ms=900):
+    """Slow press-move-release (reorder, slider, drag item)."""
+    pts = _path(int(x1), int(y1), int(x2), int(y2), ease="inout",
+                points=24)
+    # hold briefly at start so the UI picks the item up
+    script = (f"input motionevent DOWN {pts[0][0]} {pts[0][1]}; "
+              f"sleep 0.35; " +
+              "; ".join(f"sleep {max(0.004, int(ms)/1000/24):.3f}; "
+                        f"input motionevent MOVE {x} {y}"
+                        for x, y in pts[1:]) +
+              f"; sleep 0.12; input motionevent UP {pts[-1][0]} "
+              f"{pts[-1][1]}")
+    t0 = time.time()
+    shell(st, script, timeout=30)
+    print(f"drag {x1},{y1}->{x2},{y2}: "
+          f"{(time.time() - t0) * 1000:.0f}ms wall (incl. route RTT)")
+
+
+def cmd_pinch(st, x, y, scale=0.5, ms=500):
+    """Two-finger pinch. Needs the resident eyes APK
+    (dispatchGesture multi-touch); adb motionevent is single-pointer.
+    scale<1 pinch-in (zoom out), >1 spread (zoom in)."""
+    try:
+        s, f = _eyes_connect(st)
+    except Exception as e:
+        raise RuntimeError(
+            f"pinch needs the resident eyes APK (not installed yet): {e}")
+    f.write((json.dumps({"cmd": "gesture", "kind": "pinch",
+                          "x": int(x), "y": int(y),
+                          "scale": float(scale), "ms": int(ms)})
+             + "\n").encode())
+    print(f.readline().decode().strip())
+    s.close()
+
+
+def cmd_gesture(st, spec):
+    """Free-form touch path: 'x1,y1 x2,y2 ... [ms]' through waypoints,
+    eased between each pair — drawing, pattern unlock, map pan."""
+    toks = spec.split()
+    ms = 600
+    if toks and toks[-1].isdigit() and "," not in toks[-1]:
+        ms = int(toks.pop())
+    way = [tuple(map(int, t.split(","))) for t in toks]
+    if len(way) < 2:
+        raise RuntimeError("gesture needs >=2 waypoints x,y x,y ...")
+    pts = []
+    for (ax, ay), (bx, by) in zip(way, way[1:]):
+        seg = _path(ax, ay, bx, by, ease="inout", points=10)
+        pts.extend(seg if not pts else seg[1:])
+    _run_gesture(st, pts, ms, f"gesture {len(way)} waypoints")
+
+
+def cmd_profile(st, refresh=False):
+    if refresh:
+        out = shell(st, "wm size; wm density; pm list users; "
+                        "settings get secure default_input_method",
+                    timeout=30)
+        prof = load_profile()
+        m = re.search(r"Physical size: (\d+)x(\d+)", out)
+        if m:
+            prof["screen"] = {"w": int(m.group(1)),
+                              "h": int(m.group(2)),
+                              "density": prof["screen"]["density"]}
+        m = re.search(r"Physical density: (\d+)", out)
+        if m:
+            prof["screen"]["density"] = int(m.group(1))
+        users = dict(re.findall(r"UserInfo\{(\d+):([^:]+):", out))
+        if users:
+            prof["users"] = users
+        ime = out.strip().splitlines()[-1].strip()
+        if "/" in ime and "adbkeyboard" not in ime:
+            prof["ime_restore"] = ime
+        with open(PROFILE_PATH, "w") as fh:
+            json.dump(prof, fh, ensure_ascii=False, indent=1)
+        print(f"profile refreshed -> {PROFILE_PATH}")
+    print(json.dumps(load_profile(), ensure_ascii=False, indent=1))
+
+
+def cmd_warm(st):
+    """Warm-up: forwarder + adb + one echo, timed. Run before a
+    burst so the first real action isn't cold."""
+    t0 = time.time()
+    shell(st, "echo ok", timeout=30)
+    print(f"warm: connection ready in "
+          f"{(time.time() - t0) * 1000:.0f}ms")
+
+
 def cmd_swipe(st, x1, y1, x2, y2, ms=300):
-    shell(st, f"input swipe {int(x1)} {int(y1)} {int(x2)} {int(y2)} {int(ms)}")
-    print(f"swiped {x1},{y1} -> {x2},{y2} ({ms}ms)")
+    """Human swipe: eased curve + jitter (was linear input swipe)."""
+    _run_gesture(st, _path(int(x1), int(y1), int(x2), int(y2),
+                           ease="out"), int(ms),
+                 f"swipe {x1},{y1}->{x2},{y2}")
 
 
 def cmd_key(st, name):
@@ -402,12 +692,12 @@ def cmd_type(st, text):
         return
     raise RuntimeError(
         "Chinese typing needs ADBKeyboard (not installed). After "
-        "the owner agrees in chat: phone.py install-ime")
+        "Thornton agrees in chat: phone.py install-ime")
 
 
 def cmd_install_ime(st):
     """Download + install ADBKeyboard, enable it. Run ONLY with
-    the owner's go-ahead — it changes his keyboard while active."""
+    Thornton's go-ahead — it changes his keyboard while active."""
     apk = os.path.join(HERE, "ADBKeyboard.apk")
     if not os.path.exists(apk):
         url = ("https://github.com/senzhk/ADBKeyBoard/releases/download/"
@@ -436,11 +726,15 @@ def cmd_ime_restore(st):
 def cmd_open(st, name):
     # vivo 应用分身： 微信/微信小号 share one package; launching pops a
     # resolver （微信 vs Ⅱ·微信）. 小号 = the clone (Ⅱ).
+    # DEFAULT = 微信2 (clone, user 999) — Thornton 2026-12-11:
+    # never pop the 微信1/微信2 chooser. Launching with --user 999
+    # goes straight into the clone; only 微信大号 means user 0.
     prefer = None
-    if name in ("微信小号", "微信分身", "小号微信"):
-        pkg, prefer = "com.tencent.mm", "Ⅱ·微信"
-    elif name == "微信":
-        pkg, prefer = "com.tencent.mm", "微信"
+    user = None
+    if name in ("微信", "微信小号", "微信分身", "小号微信", "微信2"):
+        pkg, prefer, user = "com.tencent.mm", "Ⅱ·微信", 999
+    elif name in ("微信大号", "微信1"):
+        pkg, prefer, user = "com.tencent.mm", "微信", 0
     else:
         pkg = APP_PACKAGES.get(name.lower(), APP_PACKAGES.get(name, name))
     # Resolve the real launcher component and am-start it: monkey from
@@ -450,7 +744,8 @@ def cmd_open(st, name):
                  timeout=30).strip().splitlines()
     comp = comp[-1].strip() if comp else ""
     if "/" in comp and "No activity" not in comp:
-        out = shell(st, f"am start -n {comp}", timeout=30)
+        u = f"--user {user} " if user is not None else ""
+        out = shell(st, f"am start {u}-n {comp}", timeout=30)
     else:
         out = shell(st, f"monkey -p {pkg} "
                         "-c android.intent.category.LAUNCHER 1", timeout=30)
@@ -699,7 +994,7 @@ def _eyes_connect(st):
 def cmd_eyes(st, mode="snapshot"):
     """Talk to the resident muse-eyes accessibility agent (instant,
     event-driven). Needs APK installed + accessibility enabled by
-    the owner; clear error otherwise."""
+    Thornton; clear error otherwise."""
     try:
         s, f = _eyes_connect(st)
     except Exception as e:
@@ -839,15 +1134,42 @@ def cmd_batch(st, script):
             cmd_click(st, x, y)
         elif cmd == "swipe":
             cmd_swipe(st, *arg.split())
+        elif cmd == "tap":
+            cmd_tap(st, *arg.split())
+        elif cmd == "flick":
+            bits = arg.split()
+            cmd_flick(st, bits[0] if bits else "up",
+                      bits[1] if len(bits) > 1 else 900,
+                      bits[2] if len(bits) > 2 else 280)
+        elif cmd == "fling":
+            cmd_fling(st, *arg.split())
+        elif cmd == "longpress":
+            cmd_longpress(st, *arg.split())
+        elif cmd == "drag":
+            cmd_drag(st, *arg.split())
+        elif cmd == "pinch":
+            cmd_pinch(st, *arg.split())
+        elif cmd == "gesture":
+            cmd_gesture(st, arg)
+        elif cmd == "warm":
+            cmd_warm(st)
         elif cmd == "type":
             cmd_type(st, arg)
         elif cmd == "sleep":
             time.sleep(float(arg))
         elif cmd == "shot":
-            cmd_shot(st, jpg=True)
+            cmd_shot(st)
+        elif cmd == "eyes":
+            cmd_eyes(st)
         else:
             raise RuntimeError(f"batch: unknown step {step!r}")
         print(f"  [{cmd}] {time.time() - t0:.2f}s", flush=True)
+        elapsed = time.time() - t_all
+        if elapsed > SPEED_BUDGET_S:
+            raise RuntimeError(
+                f"batch exceeded {SPEED_BUDGET_S:.0f}s speed budget "
+                f"at step {step!r} ({elapsed:.1f}s) — switch route: "
+                "eyes structure / small jpeg / fewer round trips")
     print(f"batch total: {time.time() - t_all:.2f}s "
           f"({len(steps)} steps, one warm connection)")
 
@@ -884,7 +1206,14 @@ def main():
     sub.add_parser("status")
     p = sub.add_parser("shot"); p.add_argument("out", nargs="?")
     p.add_argument("--jpg", action="store_true",
-                   help="half-size JPEG instead of PNG")
+                   help="(legacy) JPEG instead of PNG")
+    p.add_argument("--full", action="store_true",
+                   help="legacy full-res PNG screencap (slow on relay)")
+    p.add_argument("--scale", default=0.33,
+                   help="eyes-jpeg downscale factor")
+    p = sub.add_parser("record")
+    p.add_argument("seconds", nargs="?", default=10)
+    p.add_argument("out", nargs="?")
     p = sub.add_parser("see"); p.add_argument("filter", nargs="?")
     p.add_argument("--cached", action="store_true",
                    help="read state file instantly, no fresh dump")
@@ -904,6 +1233,31 @@ def main():
     for a in ("x1", "y1", "x2", "y2"):
         p.add_argument(a)
     p.add_argument("ms", nargs="?", default=300)
+    p = sub.add_parser("tap"); p.add_argument("x"); p.add_argument("y")
+    p = sub.add_parser("flick")
+    p.add_argument("direction", nargs="?", default="up",
+                   choices=["up", "down", "left", "right"])
+    p.add_argument("distance", nargs="?", default=900)
+    p.add_argument("ms", nargs="?", default=280)
+    p = sub.add_parser("fling")
+    for a in ("x1", "y1", "x2", "y2"):
+        p.add_argument(a)
+    p.add_argument("ms", nargs="?", default=180)
+    p = sub.add_parser("longpress")
+    p.add_argument("x"); p.add_argument("y")
+    p.add_argument("ms", nargs="?", default=600)
+    p = sub.add_parser("drag")
+    for a in ("x1", "y1", "x2", "y2"):
+        p.add_argument(a)
+    p.add_argument("ms", nargs="?", default=900)
+    p = sub.add_parser("pinch")
+    p.add_argument("x"); p.add_argument("y")
+    p.add_argument("scale", nargs="?", default=0.5)
+    p.add_argument("ms", nargs="?", default=500)
+    p = sub.add_parser("gesture"); p.add_argument("spec")
+    p = sub.add_parser("profile")
+    p.add_argument("--refresh", action="store_true")
+    sub.add_parser("warm")
     p = sub.add_parser("type"); p.add_argument("text")
     p = sub.add_parser("key"); p.add_argument("name")
     p = sub.add_parser("open"); p.add_argument("name")
@@ -934,7 +1288,10 @@ def main():
         elif args.cmd == "status":
             cmd_status(st)
         elif args.cmd == "shot":
-            cmd_shot(st, args.out, jpg=args.jpg)
+            cmd_shot(st, args.out, jpg=args.jpg, full=args.full,
+                     scale=args.scale)
+        elif args.cmd == "record":
+            cmd_record(st, args.seconds, args.out)
         elif args.cmd == "see":
             cmd_see(st, args.filter, cached=args.cached)
         elif args.cmd == "state":
@@ -953,6 +1310,24 @@ def main():
             cmd_click(st, args.x, args.y)
         elif args.cmd == "swipe":
             cmd_swipe(st, args.x1, args.y1, args.x2, args.y2, args.ms)
+        elif args.cmd == "tap":
+            cmd_tap(st, args.x, args.y)
+        elif args.cmd == "flick":
+            cmd_flick(st, args.direction, args.distance, args.ms)
+        elif args.cmd == "fling":
+            cmd_fling(st, args.x1, args.y1, args.x2, args.y2, args.ms)
+        elif args.cmd == "longpress":
+            cmd_longpress(st, args.x, args.y, args.ms)
+        elif args.cmd == "drag":
+            cmd_drag(st, args.x1, args.y1, args.x2, args.y2, args.ms)
+        elif args.cmd == "pinch":
+            cmd_pinch(st, args.x, args.y, args.scale, args.ms)
+        elif args.cmd == "gesture":
+            cmd_gesture(st, args.spec)
+        elif args.cmd == "profile":
+            cmd_profile(st, refresh=args.refresh)
+        elif args.cmd == "warm":
+            cmd_warm(st)
         elif args.cmd == "type":
             cmd_type(st, args.text)
         elif args.cmd == "key":

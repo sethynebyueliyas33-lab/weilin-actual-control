@@ -1,6 +1,6 @@
 # 尾麟实际控制
 
-![version](https://img.shields.io/badge/version-v1.0.0-blue) ![license](https://img.shields.io/badge/license-MIT-green)
+![version](https://img.shields.io/badge/version-v1.1.0-blue) ![license](https://img.shields.io/badge/license-MIT-green)
 
 通过 Tailscale（尾麟）组网，让云端 AI Agent 实际控制一台 Windows 电脑和一台安卓手机：看屏幕、点界面、打字、开应用、发消息。不是远程桌面串流，是结构化控制——界面元素树（UI Automation / UIAutomator）优先，坐标点击兜底，截图只作验证。
 
@@ -13,9 +13,10 @@ weilin-actual-control/
 ├── README.md                  # 本文档：架构、构建实录、错误日志附录
 ├── docs/
 │   ├── tailscale-setup.md     # 尾麟下载/登录/批准/验在线全流程
+│   ├── speed.md               # 速度标准（45s 硬顶）/借鉴项目/实测延迟/错误日志
 │   └── platforms/
 │       ├── windows.md         # Windows 分支（已实测）
-│       ├── android.md         # 安卓分支（已实测，眼睛构建中）
+│       ├── android.md         # 安卓分支（已实测，眼睛已装并开）
 │       ├── iphone.md          # iPhone 分支（能力边界，操控不可行）
 │       └── macos.md           # Mac 分支（设计完成，未实测）
 ├── devices/
@@ -36,7 +37,7 @@ weilin-actual-control/
 | 分支 | 状态 | 文档 |
 |---|---|---|
 | Windows | 已构建并实测；常驻 Agent 真机延迟待电脑重连补测 | [docs/platforms/windows.md](docs/platforms/windows.md) |
-| 安卓 | 已构建并实测；结构化眼睛构建中 | [docs/platforms/android.md](docs/platforms/android.md) |
+| 安卓 | 已构建并实测；常驻眼睛已装并开，速度第一档 | [docs/platforms/android.md](docs/platforms/android.md) |
 | iPhone | iOS 沙盒禁止远程操控；定位为数据/通知端，不做虚假承诺 | [docs/platforms/iphone.md](docs/platforms/iphone.md) |
 | Mac | 与 Windows 同构的设计完成，未实测，跑通步骤已列明 | [docs/platforms/macos.md](docs/platforms/macos.md) |
 
