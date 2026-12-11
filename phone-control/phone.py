@@ -411,7 +411,7 @@ def cmd_install_ime(st):
     apk = os.path.join(HERE, "ADBKeyboard.apk")
     if not os.path.exists(apk):
         url = ("https://github.com/senzhk/ADBKeyBoard/releases/download/"
-               "v2.4-dev/ADBKeyboard.apk")
+               "v2.5-dev/keyboardservice-debug.apk")
         print(f"downloading {url}")
         subprocess.run(["curl", "-sL", "-o", apk, url], check=True)
     s = ensure_connected(st)
@@ -434,7 +434,15 @@ def cmd_ime_restore(st):
 
 
 def cmd_open(st, name):
-    pkg = APP_PACKAGES.get(name.lower(), APP_PACKAGES.get(name, name))
+    # vivo 应用分身： 微信/微信小号 share one package; launching pops a
+    # resolver （微信 vs Ⅱ·微信）. 小号 = the clone (Ⅱ).
+    prefer = None
+    if name in ("微信小号", "微信分身", "小号微信"):
+        pkg, prefer = "com.tencent.mm", "Ⅱ·微信"
+    elif name == "微信":
+        pkg, prefer = "com.tencent.mm", "微信"
+    else:
+        pkg = APP_PACKAGES.get(name.lower(), APP_PACKAGES.get(name, name))
     # Resolve the real launcher component and am-start it: monkey from
     # another app's page silently no-ops on vivo/Android 16.
     comp = shell(st, "cmd package resolve-activity --brief "
@@ -451,6 +459,15 @@ def cmd_open(st, name):
         raise RuntimeError(f"cannot launch {name} ({pkg}): {out.strip()}")
     time.sleep(1.5)
     top = _top_activity(st)
+    if top and "doubleinstance" in top[0] and prefer:
+        snap = _snapshot(st)
+        hits = [n for n in snap["nodes"] if n["label"] == prefer]
+        if hits:
+            cx, cy = hits[0]["center"]
+            shell(st, f"input tap {cx} {cy}")
+            print(f"vivo 分身选择框： tapped [{prefer}]")
+            time.sleep(2.5)
+            top = _top_activity(st)
     if top and top[0] == pkg:
         print(f"opened {name} ({pkg}), front: {top[0]}/{top[1]}")
     else:
@@ -645,13 +662,13 @@ def cmd_watch(st, interval=0):
     keeps screen-state.json current and prints only changes.
     The resident eyes APK replaces this with event-driven push."""
     print("watching screen structure (Ctrl-C to stop); "
-          f"state file: {STATE_FILE}")
+          f"state file: {STATE_FILE}", flush=True)
     last_sig = None
     while True:
         try:
             snap = _snapshot(st)
         except Exception as e:
-            print(f"watch: {e} (retrying)")
+            print(f"watch: {e} (retrying)", flush=True)
             time.sleep(3)
             continue
         _save_snapshot(snap)
@@ -663,7 +680,7 @@ def cmd_watch(st, interval=0):
             print(f"[{time.strftime('%H:%M:%S')}] "
                   f"{snap['package']}/{snap['activity']} "
                   f"({snap['dump_seconds']}s/dump): "
-                  + " | ".join(labels[:15]))
+                  + " | ".join(labels[:15]), flush=True)
         if interval:
             time.sleep(float(interval))
 
@@ -758,6 +775,102 @@ def cmd_tap_text(st, text):
     print(f"tapped [{n['label']}] at {cx},{cy}")
 
 
+def cmd_ping(st, n=5):
+    """Route latency proof: tunnel CONNECT time + adb shell RTT.
+    Direct tailnet path = tens of ms; relayed = hundreds. The VM
+    client cannot see DERP/direct directly, RTT is the evidence."""
+    times = []
+    for _ in range(int(n)):
+        t0 = time.time()
+        s = _connect_via_tunnel(st["phone_ip"], st["connect_port"],
+                                timeout=15)
+        times.append(round((time.time() - t0) * 1000))
+        s.close()
+    print(f"tunnel CONNECT ms: {times}")
+    rtts = []
+    for _ in range(int(n)):
+        t0 = time.time()
+        shell(st, "echo ok", timeout=30)
+        rtts.append(round((time.time() - t0) * 1000))
+    print(f"adb shell echo RTT ms: {rtts}")
+    med = sorted(rtts)[len(rtts) // 2]
+    print(f"median shell RTT {med}ms — "
+          + ("direct/fast path" if med < 400 else
+             "slow path (likely relayed); keep actions batched"))
+
+
+def cmd_batch(st, script):
+    """Many actions, ONE process, ONE warm connection, shared
+    snapshots. DSL, semicolon-separated:
+      open 微信小号; see; tap-text 发送; wait-text 已发送 20;
+      key HOME; click 630 1400; swipe 630 2000 630 800; type 你好;
+      sleep 1; screen; find 微信
+    Each step timed; total printed. This is how a request lands
+    well under a minute: no reconnect, no repeat dumps."""
+    steps = [s.strip() for s in script.split(";") if s.strip()]
+    t_all = time.time()
+    for step in steps:
+        t0 = time.time()
+        parts = step.split(None, 1)
+        cmd = parts[0]
+        arg = parts[1] if len(parts) > 1 else ""
+        if cmd == "open":
+            cmd_open(st, arg)
+        elif cmd == "see":
+            cmd_see(st, arg or None)
+        elif cmd == "screen":
+            cmd_screen(st)
+        elif cmd == "state":
+            cmd_state(st)
+        elif cmd == "find":
+            cmd_find(st, arg)
+        elif cmd == "tap-text":
+            cmd_tap_text(st, arg)
+        elif cmd == "wait-text":
+            bits = arg.rsplit(None, 1)
+            if len(bits) == 2 and bits[1].replace(".", "").isdigit():
+                cmd_wait_text(st, bits[0], float(bits[1]))
+            else:
+                cmd_wait_text(st, arg)
+        elif cmd == "key":
+            cmd_key(st, arg)
+        elif cmd == "click":
+            x, y = arg.split()
+            cmd_click(st, x, y)
+        elif cmd == "swipe":
+            cmd_swipe(st, *arg.split())
+        elif cmd == "type":
+            cmd_type(st, arg)
+        elif cmd == "sleep":
+            time.sleep(float(arg))
+        elif cmd == "shot":
+            cmd_shot(st, jpg=True)
+        else:
+            raise RuntimeError(f"batch: unknown step {step!r}")
+        print(f"  [{cmd}] {time.time() - t0:.2f}s", flush=True)
+    print(f"batch total: {time.time() - t_all:.2f}s "
+          f"({len(steps)} steps, one warm connection)")
+
+
+def cmd_keepalive(st, interval=20):
+    """Hold the adb connection warm so the first real action is not
+    cold: light echo every N seconds, reconnect on failure."""
+    print("keepalive: holding phone connection warm (Ctrl-C to stop)",
+          flush=True)
+    while True:
+        try:
+            shell(st, "echo ok", timeout=30)
+            print(f"[{time.strftime('%H:%M:%S')}] warm", flush=True)
+        except Exception as e:
+            print(f"[{time.strftime('%H:%M:%S')}] cold ({e}); "
+                  "reconnecting", flush=True)
+            try:
+                ensure_connected(st)
+            except Exception:
+                pass
+        time.sleep(float(interval))
+
+
 def cmd_shell(st, cmd):
     print(shell(st, cmd, timeout=120), end="")
 
@@ -798,6 +911,10 @@ def main():
     p = sub.add_parser("uia"); p.add_argument("filter", nargs="?")
     p = sub.add_parser("tap-text"); p.add_argument("text")
     p = sub.add_parser("shell"); p.add_argument("command")
+    p = sub.add_parser("batch"); p.add_argument("script")
+    p = sub.add_parser("ping"); p.add_argument("n", nargs="?", default=5)
+    p = sub.add_parser("keepalive")
+    p.add_argument("interval", nargs="?", default=20)
     sub.add_parser("install-ime")
     sub.add_parser("ime-restore")
     p = sub.add_parser("_forward")  # internal detached forwarder
@@ -850,6 +967,12 @@ def main():
             cmd_tap_text(st, args.text)
         elif args.cmd == "shell":
             cmd_shell(st, args.command)
+        elif args.cmd == "batch":
+            cmd_batch(st, args.script)
+        elif args.cmd == "ping":
+            cmd_ping(st, args.n)
+        elif args.cmd == "keepalive":
+            cmd_keepalive(st, args.interval)
         elif args.cmd == "install-ime":
             cmd_install_ime(st)
         elif args.cmd == "ime-restore":

@@ -1,5 +1,7 @@
 # 尾麟实际控制
 
+![version](https://img.shields.io/badge/version-v1.0.0-blue) ![license](https://img.shields.io/badge/license-MIT-green)
+
 通过 Tailscale（尾麟）组网，让云端 AI Agent 实际控制一台 Windows 电脑和一台安卓手机：看屏幕、点界面、打字、开应用、发消息。不是远程桌面串流，是结构化控制——界面元素树（UI Automation / UIAutomator）优先，坐标点击兜底，截图只作验证。
 
 本仓库记录 2026-12-11 凌晨一夜的完整构建过程。协作模式贯穿全程：**人提出想法和要求，AI 设计并构建技术，实测验证，错误日志与修复一并留档。** 每个组件按同一条链记录：需求 → 技术设计 → 实现 → 错误日志与修复 → 实测验证。
@@ -218,6 +220,13 @@ screencap did not return a PNG (screen off/locked?)
 | `open 微信` 后微信没来到前台，仍停在设置页 | 国产 ROM 后台启动界面限制 | 待解：尝试显式组件启动 / 后台弹出界面权限，以 UI 树而非截图验证前台应用 |
 | 一次截图 60 秒超时 | 尾麟绕中继时链路抖动 | 有界重试；截图降级为兜底手段（见组件六） |
 
+```
+Failure [INSTALL_PARSE_FAILED_NOT_APK: Failed to parse .../base.apk]
+```
+中文输入法 ADBKeyboard 首次安装失败。根因不在手机：下载地址写错，旧地址返回 404，下载到的是 9 字节的 `Not Found` 文本，被当作 APK 安装。修复：改用上游 v2.5-dev 的 `keyboardservice-debug.apk`（含安卓 16 适配），下载后校验文件类型再安装。修复后安装成功，中文广播输入实测可用，用完恢复原键盘。
+
+应用分身选择框：国产 ROM 的应用分身使微信与微信小号共用同一包名，启动时弹出「选择要使用的应用」选择框（微信 / Ⅱ·微信），自动化若不处理会卡在选择框。修复：`open 微信` / `open 微信小号` 启动后检测选择框节点，按目标账号点选对应入口。实测进入小号并完成消息发送。
+
 **实测验证。** 配对成功；连接成功，设备为安卓 16，电量 92%；截图 1260×2800 验证通过，画面确认「当前已连接」。构建期 mock 测试 8/8（转发器回环、隧道 CONNECT 格式、UIA XML 解析、键码/包名映射、ADB 二进制可用）。
 
 ---
@@ -280,6 +289,8 @@ screencap did not return a PNG (screen off/locked?)
 - `error: protocol fault (couldn't read status message)` → 组件五
 - screencap 警告行污染 PNG 头 → 组件五
 - 国产 ROM 后台启动应用不到前台 → 组件五（待解）
+- `INSTALL_PARSE_FAILED_NOT_APK`（ADBKeyboard 下载地址 404）→ 组件五
+- 应用分身选择框拦截启动 → 组件五
 
 ## 许可
 

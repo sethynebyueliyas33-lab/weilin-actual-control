@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+state.json
+screen-state.json
+eyes-token.txt
+*.apk
+*.idsig
+platform-tools/
+*.muse-github-snapshot-sync.json
+.DS_Store
