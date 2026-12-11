@@ -1,0 +1,863 @@
+#!/usr/bin/env python3
+"""phone.py — one-command control of the owner's Android phone (vivo <android-phone>,
+WeChat small account), mirroring pc.py's interface.
+
+Channel: phone is on his tailnet (<phone-tailnet-ip>). The VM reaches the
+tailnet only through the runtime HTTP proxy on port 3130 (CONNECT).
+ADB cannot use an HTTP proxy, so phone.py runs a tiny local TCP
+forwarder: adb connects to 127.0.0.1:<localport>, the forwarder relays
+through the tunnel proxy to the phone's wireless-debugging port.
+
+Pairing (once): the owner enables Developer options + Wireless debugging
+on the phone, taps "Pair device with pairing code", and gives the
+6-digit code + pairing port shown. Then:
+    phone.py pair <port> <code>       # or pair <ip:port> <code>
+    phone.py connect <connect-port>   # port on the Wireless debugging
+                                      # main screen (different from pair)
+After that every command auto-connects. Wireless-debugging ports change
+on phone reboot / toggling the switch: re-run `connect <new-port>`
+(pairing itself survives reboot).
+
+Chinese typing: `input text` cannot do Chinese. Routes, in order:
+1. ADBKeyboard IME if installed (broadcast ADB_INPUT_TEXT) — preferred.
+2. ASCII-only fallback via `input text`.
+`phone.py install-ime` downloads + installs ADBKeyboard and enables it
+— ONLY run that after the owner agrees in chat (it changes his keyboard;
+switch back with `phone.py ime-restore`).
+
+Standing rules (same as pc-control): background work on his phone stays
+silent; never mention terminal mechanics to the owner in reports, just
+results; sending messages as him only when he asked.
+"""
+import argparse
+import base64
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+import xml.etree.ElementTree as ET
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ADB = os.path.join(HERE, "platform-tools", "adb")
+STATE_PATH = os.path.join(HERE, "state.json")
+DEFAULT_PHONE_IP = "<phone-tailnet-ip>"          # <android-phone> on his tailnet
+LOCAL_CONNECT_PORT = 15555
+LOCAL_PAIR_PORT = 15556
+
+APP_PACKAGES = {
+    "微信": "com.tencent.mm", "wechat": "com.tencent.mm",
+    "抖音": "com.ss.android.ugc.aweme", "douyin": "com.ss.android.ugc.aweme",
+    "小红书": "com.xingin.xhs", "bilibili": "tv.danmaku.bili",
+    "b站": "tv.danmaku.bili", "网易云": "com.netease.cloudmusic",
+    "网易云音乐": "com.netease.cloudmusic", "qq": "com.tencent.mobileqq",
+    "支付宝": "com.eg.android.AlipayGphone", "淘宝": "com.taobao.taobao",
+    "设置": "com.android.settings", "settings": "com.android.settings",
+    "chrome": "com.android.chrome", "尾麟": "com.tailscale.ipn",
+    "tailscale": "com.tailscale.ipn",
+}
+
+KEYCODES = {
+    "HOME": 3, "BACK": 4, "CALL": 5, "ENDCALL": 6, "VOLUME_UP": 24,
+    "VOLUME_DOWN": 25, "POWER": 26, "CAMERA": 27, "ENTER": 66,
+    "DEL": 67, "BACKSPACE": 67, "TAB": 61, "SPACE": 62, "MENU": 82,
+    "SEARCH": 84, "ESC": 111, "ESCAPE": 111, "APP_SWITCH": 187,
+    "RECENTS": 187, "WAKEUP": 224, "SLEEP": 223, "DPAD_UP": 19,
+    "DPAD_DOWN": 20, "DPAD_LEFT": 21, "DPAD_RIGHT": 22, "DPAD_CENTER": 23,
+}
+
+
+# ---------------------------------------------------------------- state
+def load_state():
+    st = {"phone_ip": DEFAULT_PHONE_IP, "connect_port": None,
+          "paired": False, "prev_ime": None}
+    try:
+        with open(STATE_PATH) as f:
+            st.update(json.load(f))
+    except Exception:
+        pass
+    return st
+
+
+def save_state(st):
+    with open(STATE_PATH, "w") as f:
+        json.dump(st, f, indent=1)
+
+
+# ------------------------------------------------------- tunnel forwarder
+def _proxy_addr():
+    """Runtime proxy host, port swapped to 3130 (tailnet tunnel).
+    Credentials come from env and are never printed."""
+    from urllib.parse import urlparse
+    raw = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or ""
+    u = urlparse(raw)
+    if not u.hostname:
+        raise RuntimeError("HTTPS_PROXY not set; cannot reach tailnet")
+    auth = ""
+    if u.username:
+        cred = u.username + (":" + u.password if u.password else "")
+        auth = "Proxy-Authorization: Basic " + \
+            base64.b64encode(cred.encode()).decode() + "\r\n"
+    return u.hostname, 3130, auth
+
+
+def _connect_via_tunnel(host, port, timeout=25):
+    phost, pport, auth = _proxy_addr()
+    s = socket.create_connection((phost, pport), timeout=timeout)
+    req = (f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n"
+           f"{auth}\r\n")
+    s.sendall(req.encode())
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = s.recv(4096)
+        if not chunk:
+            s.close()
+            raise RuntimeError(f"tunnel closed connecting to {host}:{port} "
+                               "(phone offline? Tailscale off? wrong port?)")
+        buf += chunk
+    status = buf.split(b"\r\n", 1)[0].decode(errors="replace")
+    if " 200 " not in status:
+        s.close()
+        raise RuntimeError(f"tunnel CONNECT failed: {status}")
+    return s
+
+
+def _relay(a, b):
+    try:
+        while True:
+            data = a.recv(65536)
+            if not data:
+                break
+            b.sendall(data)
+    except OSError:
+        pass
+    finally:
+        for s in (a, b):
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
+def run_forwarder(local_port, host, remote_port):
+    """Blocking forwarder loop (run as detached child via _forward)."""
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", local_port))
+    srv.listen(16)
+    while True:
+        client, _ = srv.accept()
+        try:
+            upstream = _connect_via_tunnel(host, remote_port)
+        except Exception:
+            client.close()
+            continue
+        threading.Thread(target=_relay, args=(client, upstream),
+                         daemon=True).start()
+        threading.Thread(target=_relay, args=(upstream, client),
+                         daemon=True).start()
+
+
+def _port_listening(port):
+    s = socket.socket()
+    s.settimeout(0.5)
+    try:
+        s.connect(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def ensure_forwarder(local_port, host, remote_port):
+    """Start (or reuse) a detached forwarder for host:remote_port.
+    A marker file records the target; if it changed, kill and restart."""
+    marker = os.path.join(HERE, f".fwd-{local_port}.json")
+    target = {"host": host, "port": remote_port}
+    try:
+        with open(marker) as f:
+            old = json.load(f)
+    except Exception:
+        old = None
+    if old and old.get("host") == host and old.get("port") == remote_port \
+            and _port_listening(local_port):
+        return
+    if old and old.get("pid"):
+        try:
+            os.kill(old["pid"], 9)
+        except OSError:
+            pass
+        time.sleep(0.3)
+    proc = subprocess.Popen(
+        [sys.executable, os.path.abspath(__file__), "_forward",
+         str(local_port), host, str(remote_port)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True)
+    target["pid"] = proc.pid
+    with open(marker, "w") as f:
+        json.dump(target, f)
+    for _ in range(50):
+        if _port_listening(local_port):
+            return
+        time.sleep(0.1)
+    raise RuntimeError(f"forwarder on 127.0.0.1:{local_port} did not start")
+
+
+# ------------------------------------------------------------------- adb
+def adb(*args, timeout=60, binary=False, check=True):
+    if not os.path.exists(ADB):
+        raise RuntimeError(f"adb missing at {ADB} (platform-tools not fetched)")
+    r = subprocess.run([ADB, *args], capture_output=True, timeout=timeout)
+    if binary:
+        if check and r.returncode != 0:
+            raise RuntimeError(f"adb {' '.join(args)} failed: "
+                               f"{r.stderr.decode(errors='replace').strip()}")
+        return r.stdout
+    out = r.stdout.decode(errors="replace")
+    err = r.stderr.decode(errors="replace")
+    if check and r.returncode != 0:
+        raise RuntimeError(f"adb {' '.join(args)} failed "
+                           f"({r.returncode}): {out.strip()} {err.strip()}")
+    return out + err
+
+
+def serial():
+    return f"127.0.0.1:{LOCAL_CONNECT_PORT}"
+
+
+def ensure_connected(st):
+    """Make sure forwarder + adb connection are up. Returns serial."""
+    if not st.get("connect_port"):
+        raise RuntimeError(
+            "not connected yet: run `phone.py pair <port> <code>` once, "
+            "then `phone.py connect <connect-port>` (ports from the "
+            "phone's Wireless debugging screen)")
+    ensure_forwarder(LOCAL_CONNECT_PORT, st["phone_ip"], st["connect_port"])
+    out = adb("devices", check=False)
+    if f"{serial()}\tdevice" in out:
+        return serial()
+    adb("disconnect", serial(), check=False)
+    out = adb("connect", serial(), timeout=40, check=False)
+    if "connected" not in out:
+        raise RuntimeError(
+            f"adb connect failed: {out.strip()} — phone awake? Tailscale "
+            "on? Wireless debugging still on (port changes on reboot: "
+            "re-run `phone.py connect <new-port>`)?")
+    return serial()
+
+
+def shell(st, cmd, timeout=60):
+    s = ensure_connected(st)
+    return adb("-s", s, "shell", cmd, timeout=timeout)
+
+
+# --------------------------------------------------------------- commands
+def cmd_pair(st, target, code):
+    # target: "<port>" or "<ip:port>" as shown on the phone. The phone
+    # shows its LAN IP; over the tailnet we must dial the tailnet IP with
+    # the same pairing port.
+    if ":" in target:
+        ip, port = target.rsplit(":", 1)
+        if not ip.startswith("100."):
+            print(f"note: {ip} is the LAN address; dialing tailnet "
+                  f"{st['phone_ip']}:{port} instead", file=sys.stderr)
+    else:
+        port = target
+    port = int(port)
+    ensure_forwarder(LOCAL_PAIR_PORT, st["phone_ip"], port)
+    out = adb("pair", f"127.0.0.1:{LOCAL_PAIR_PORT}", code,
+              timeout=60, check=False)
+    print(out.strip())
+    if "Successfully paired" in out:
+        st["paired"] = True
+        save_state(st)
+        print("paired. Next: phone.py connect <connect-port> "
+              "(port on the Wireless debugging main screen)")
+    else:
+        raise RuntimeError("pairing failed — code/port fresh? pairing "
+                           "dialog still open on the phone?")
+
+
+def cmd_connect(st, port=None):
+    if port:
+        st["connect_port"] = int(port)
+        save_state(st)
+    s = ensure_connected(st)
+    model = adb("-s", s, "shell", "getprop ro.product.model").strip()
+    rel = adb("-s", s, "shell", "getprop ro.build.version.release").strip()
+    print(f"connected: {model} (Android {rel}) via {s}")
+
+
+def cmd_status(st):
+    print(f"phone tailnet IP: {st['phone_ip']}")
+    print(f"paired: {st.get('paired')}, connect port: {st.get('connect_port')}")
+    try:
+        s = ensure_connected(st)
+    except Exception as e:
+        print(f"connection: DOWN ({e})")
+        return
+    props = shell(st, "getprop ro.product.model; getprop ro.build.version.release; "
+                      "getprop ro.build.version.sdk")
+    batt = shell(st, "dumpsys battery | grep -E 'level|status|AC powered|USB powered'")
+    print(f"connection: up ({s})")
+    print("model/android/sdk:\n" + props.strip())
+    print("battery:\n" + batt.strip())
+
+
+def cmd_shot(st, out=None, jpg=False):
+    """Screenshot is the FALLBACK eye (tree is primary). Default output
+    is ONE rolling file overwritten every time — never accumulates.
+    --jpg downscales to half size JPEG (~5-10x smaller)."""
+    s = ensure_connected(st)
+    png = None
+    try:
+        raw = adb("-s", s, "exec-out", "screencap", "-p",
+                  timeout=30, binary=True)
+        idx = raw.find(b"\x89PNG")
+        if idx >= 0:
+            png = raw[idx:]
+    except Exception:
+        png = None
+    if not png:
+        # fallback: capture to file on phone, pull it
+        shell(st, "screencap -p /sdcard/muse-eye.png", timeout=30)
+        tmp = "/tmp/phone-eye-pull.png"
+        adb("-s", s, "pull", "/sdcard/muse-eye.png", tmp, timeout=60)
+        with open(tmp, "rb") as f:
+            png = f.read()
+        os.unlink(tmp)
+    if not png.startswith(b"\x89PNG"):
+        raise RuntimeError("screencap did not return a PNG "
+                           "(screen off/locked?)")
+    if jpg:
+        import io
+        from PIL import Image
+        im = Image.open(io.BytesIO(png)).convert("RGB")
+        im = im.resize((im.width // 2, im.height // 2))
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", quality=70)
+        data = buf.getvalue()
+        out = out or "/tmp/phone-eye.jpg"
+    else:
+        data = png
+        out = out or "/tmp/phone-eye.png"
+    with open(out, "wb") as f:   # rolling: same path, overwritten
+        f.write(data)
+    print(f"shot: {out} {len(data)} bytes (rolling file, overwritten)")
+
+
+def cmd_click(st, x, y):
+    shell(st, f"input tap {int(x)} {int(y)}")
+    print(f"clicked {x} {y}")
+
+
+def cmd_swipe(st, x1, y1, x2, y2, ms=300):
+    shell(st, f"input swipe {int(x1)} {int(y1)} {int(x2)} {int(y2)} {int(ms)}")
+    print(f"swiped {x1},{y1} -> {x2},{y2} ({ms}ms)")
+
+
+def cmd_key(st, name):
+    code = KEYCODES.get(name.upper())
+    if code is None:
+        try:
+            code = int(name)
+        except ValueError:
+            raise RuntimeError(f"unknown key {name!r}; known: "
+                               + ", ".join(sorted(KEYCODES)))
+    shell(st, f"input keyevent {code}")
+    print(f"key {name} ({code})")
+
+
+def _ime_list(st):
+    return shell(st, "ime list -s")
+
+
+def cmd_type(st, text):
+    if "com.android.adbkeyboard" in _ime_list(st):
+        cur = shell(st, "settings get secure default_input_method").strip()
+        if "adbkeyboard" not in cur:
+            if not st.get("prev_ime"):
+                st["prev_ime"] = cur
+                save_state(st)
+            shell(st, "ime enable com.android.adbkeyboard/.AdbIME")
+            shell(st, "ime set com.android.adbkeyboard/.AdbIME")
+            time.sleep(0.5)
+        b64 = base64.b64encode(text.encode()).decode()
+        shell(st, f"am broadcast -a ADB_INPUT_B64 --es msg {b64}")
+        print(f"typed {len(text)} chars (ADBKeyboard)")
+        return
+    if all(ord(c) < 128 for c in text):
+        esc = text.replace("\\", "\\\\").replace(" ", "%s") \
+                  .replace("'", "\\'").replace('"', '\\"')
+        shell(st, f"input text '{esc}'")
+        print(f"typed {len(text)} chars (input text, ASCII)")
+        return
+    raise RuntimeError(
+        "Chinese typing needs ADBKeyboard (not installed). After "
+        "the owner agrees in chat: phone.py install-ime")
+
+
+def cmd_install_ime(st):
+    """Download + install ADBKeyboard, enable it. Run ONLY with
+    the owner's go-ahead — it changes his keyboard while active."""
+    apk = os.path.join(HERE, "ADBKeyboard.apk")
+    if not os.path.exists(apk):
+        url = ("https://github.com/senzhk/ADBKeyBoard/releases/download/"
+               "v2.4-dev/ADBKeyboard.apk")
+        print(f"downloading {url}")
+        subprocess.run(["curl", "-sL", "-o", apk, url], check=True)
+    s = ensure_connected(st)
+    cur = shell(st, "settings get secure default_input_method").strip()
+    if "adbkeyboard" not in cur:
+        st["prev_ime"] = cur
+        save_state(st)
+    print(adb("-s", s, "install", "-r", apk, timeout=180).strip())
+    shell(st, "ime enable com.android.adbkeyboard/.AdbIME")
+    shell(st, "ime set com.android.adbkeyboard/.AdbIME")
+    print("ADBKeyboard active. Restore his keyboard: phone.py ime-restore")
+
+
+def cmd_ime_restore(st):
+    prev = st.get("prev_ime")
+    if not prev:
+        raise RuntimeError("no previous IME recorded")
+    shell(st, f"ime set {prev}")
+    print(f"keyboard restored: {prev}")
+
+
+def cmd_open(st, name):
+    pkg = APP_PACKAGES.get(name.lower(), APP_PACKAGES.get(name, name))
+    # Resolve the real launcher component and am-start it: monkey from
+    # another app's page silently no-ops on vivo/Android 16.
+    comp = shell(st, "cmd package resolve-activity --brief "
+                     f"-c android.intent.category.LAUNCHER {pkg}",
+                 timeout=30).strip().splitlines()
+    comp = comp[-1].strip() if comp else ""
+    if "/" in comp and "No activity" not in comp:
+        out = shell(st, f"am start -n {comp}", timeout=30)
+    else:
+        out = shell(st, f"monkey -p {pkg} "
+                        "-c android.intent.category.LAUNCHER 1", timeout=30)
+    if "Error" in out or "No activities found" in out \
+            or "monkey aborted" in out:
+        raise RuntimeError(f"cannot launch {name} ({pkg}): {out.strip()}")
+    time.sleep(1.5)
+    top = _top_activity(st)
+    if top and top[0] == pkg:
+        print(f"opened {name} ({pkg}), front: {top[0]}/{top[1]}")
+    else:
+        print(f"launch sent for {name} ({pkg}); front now: "
+              f"{top[0] + '/' + top[1] if top else 'unknown'} "
+              "(app may still be loading or vivo blocked background "
+              "start — check `screen`)")
+
+
+def cmd_windows(st):
+    top = _top_activity(st)
+    print(f"front: {top[0]}/{top[1]}" if top else "front: unknown")
+
+
+# ------------------------------------------------------------- eyes
+# Primary vision = structured UI tree, NOT screenshots. One dump is
+# ~4s on this phone (uiautomator itself is slow), so `watch` polls and
+# keeps screen-state.json always-current; `state`/`see --cached` read
+# it instantly. The resident accessibility APK (muse-eyes, port 27183)
+# streams the same structure event-driven with no dump cost — `eyes`
+# talks to it when installed+enabled.
+STATE_FILE = os.path.join(HERE, "screen-state.json")
+EYES_PORT = 27183
+EYES_TOKEN_PATH = os.path.join(HERE, "eyes-token.txt")
+
+
+def _uia_nodes(st):
+    xml = shell(st, "uiautomator dump /sdcard/window_dump.xml "
+                    ">/dev/null 2>&1; cat /sdcard/window_dump.xml",
+                timeout=60)
+    start = xml.find("<?xml")
+    if start > 0:
+        xml = xml[start:]
+    root = ET.fromstring(xml)
+    nodes = []
+    for el in root.iter("node"):
+        bounds = el.get("bounds", "")
+        m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", bounds)
+        if not m:
+            continue
+        x1, y1, x2, y2 = map(int, m.groups())
+        nodes.append({
+            "text": el.get("text", ""), "desc": el.get("content-desc", ""),
+            "class": el.get("class", "").rsplit(".", 1)[-1],
+            "clickable": el.get("clickable") == "true",
+            "editable": "EditText" in el.get("class", ""),
+            "bounds": (x1, y1, x2, y2),
+            "center": ((x1 + x2) // 2, (y1 + y2) // 2),
+        })
+    return nodes
+
+
+def _compact(nodes):
+    """Dedupe + keep only what eyes need: labeled or clickable nodes,
+    sorted top-to-bottom. This is the shared screen structure."""
+    seen, out = set(), []
+    for n in nodes:
+        label = (n["text"] or n["desc"] or "").strip()
+        if not label and not n["clickable"] and not n["editable"]:
+            continue
+        if label == "null":
+            label = ""
+            if not n["clickable"]:
+                continue
+        key = (label, n["bounds"])
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"label": label[:120], "class": n["class"],
+                    "clickable": n["clickable"],
+                    "editable": n["editable"],
+                    "bounds": list(n["bounds"]),
+                    "center": list(n["center"])})
+    out.sort(key=lambda n: (n["bounds"][1], n["bounds"][0]))
+    return out
+
+
+def _top_activity(st):
+    out = shell(st, "dumpsys activity activities | "
+                    "grep -m1 topResumedActivity", timeout=30)
+    m = re.search(r"topResumedActivity=ActivityRecord\{\S+ \S+ "
+                  r"([\w.]+)/([\w.$]+)", out)
+    return (m.group(1), m.group(2)) if m else None
+
+
+def _snapshot(st):
+    t0 = time.time()
+    nodes = _compact(_uia_nodes(st))
+    top = _top_activity(st)
+    return {"ts": round(time.time(), 1),
+            "package": top[0] if top else None,
+            "activity": top[1] if top else None,
+            "nodes": nodes,
+            "dump_seconds": round(time.time() - t0, 2)}
+
+
+def _save_snapshot(snap):
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(snap, f, ensure_ascii=False)
+    os.replace(tmp, STATE_FILE)
+
+
+def _load_snapshot():
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _print_snapshot(snap, filt=None, limit=60):
+    age = round(time.time() - snap["ts"], 1)
+    print(f"screen: {snap.get('package')}/{snap.get('activity')} "
+          f"({len(snap['nodes'])} elements, {age}s old)")
+    shown = 0
+    for n in snap["nodes"]:
+        if filt and filt not in n["label"]:
+            continue
+        if not n["label"] and not filt:
+            continue
+        cx, cy = n["center"]
+        print(f"  [{n['label']}] {n['class']} center={cx},{cy}"
+              f"{' tap' if n['clickable'] else ''}"
+              f"{' input' if n['editable'] else ''}")
+        shown += 1
+        if shown >= limit:
+            print(f"  ... ({len(snap['nodes']) - shown} more, "
+                  "filter with `see <文字>`)")
+            break
+
+
+def cmd_see(st, filt=None, cached=False):
+    if cached:
+        snap = _load_snapshot()
+        if not snap:
+            raise RuntimeError("no cached state yet — run `watch` "
+                               "or `see` once")
+    else:
+        snap = _snapshot(st)
+        _save_snapshot(snap)
+    _print_snapshot(snap, filt)
+
+
+def cmd_state(st):
+    snap = _load_snapshot()
+    if not snap:
+        raise RuntimeError("no state file yet — run `watch` (keeps it "
+                           "live) or `see` once")
+    _print_snapshot(snap)
+
+
+def cmd_screen(st):
+    snap = _snapshot(st)
+    _save_snapshot(snap)
+    _print_snapshot(snap, limit=25)
+
+
+def cmd_find(st, text):
+    snap = _snapshot(st)
+    _save_snapshot(snap)
+    hits = [n for n in snap["nodes"] if text in n["label"]]
+    if not hits:
+        raise RuntimeError(f"no element containing {text!r} on "
+                           f"{snap.get('package')}")
+    for n in hits:
+        cx, cy = n["center"]
+        print(f"[{n['label']}] {n['class']} center={cx},{cy} "
+              f"bounds={n['bounds']}"
+              f"{' clickable' if n['clickable'] else ''}")
+
+
+def cmd_wait_text(st, text, seconds=30):
+    deadline = time.time() + float(seconds)
+    while True:
+        snap = _snapshot(st)
+        _save_snapshot(snap)
+        hits = [n for n in snap["nodes"] if text in n["label"]]
+        if hits:
+            n = hits[0]
+            print(f"found [{n['label']}] center={n['center'][0]},"
+                  f"{n['center'][1]} on {snap.get('package')}")
+            return
+        if time.time() >= deadline:
+            raise RuntimeError(f"{text!r} did not appear within "
+                               f"{seconds}s (front: {snap.get('package')})")
+        time.sleep(0.5)
+
+
+def cmd_watch(st, interval=0):
+    """Continuous structured screen sharing (polling fallback):
+    keeps screen-state.json current and prints only changes.
+    The resident eyes APK replaces this with event-driven push."""
+    print("watching screen structure (Ctrl-C to stop); "
+          f"state file: {STATE_FILE}")
+    last_sig = None
+    while True:
+        try:
+            snap = _snapshot(st)
+        except Exception as e:
+            print(f"watch: {e} (retrying)")
+            time.sleep(3)
+            continue
+        _save_snapshot(snap)
+        sig = (snap["package"],
+               tuple(n["label"] for n in snap["nodes"] if n["label"]))
+        if sig != last_sig:
+            last_sig = sig
+            labels = [n["label"] for n in snap["nodes"] if n["label"]]
+            print(f"[{time.strftime('%H:%M:%S')}] "
+                  f"{snap['package']}/{snap['activity']} "
+                  f"({snap['dump_seconds']}s/dump): "
+                  + " | ".join(labels[:15]))
+        if interval:
+            time.sleep(float(interval))
+
+
+def _eyes_connect(st):
+    token = ""
+    if os.path.exists(EYES_TOKEN_PATH):
+        with open(EYES_TOKEN_PATH) as f:
+            token = f.read().strip()
+    s = _connect_via_tunnel(st["phone_ip"], EYES_PORT, timeout=15)
+    f = s.makefile("rwb", buffering=0)
+    f.write((json.dumps({"token": token}) + "\n").encode())
+    return s, f
+
+
+def cmd_eyes(st, mode="snapshot"):
+    """Talk to the resident muse-eyes accessibility agent (instant,
+    event-driven). Needs APK installed + accessibility enabled by
+    the owner; clear error otherwise."""
+    try:
+        s, f = _eyes_connect(st)
+    except Exception as e:
+        raise RuntimeError(
+            f"resident eyes agent unreachable ({e}). APK installed and "
+            "accessibility enabled? Until then `watch` is the live "
+            "structure feed.")
+    if mode == "watch":
+        f.write(b'{"cmd":"watch"}\n')
+        print("eyes: streaming live structure (Ctrl-C to stop)")
+        for line in f:
+            snap = json.loads(line)
+            _save_snapshot({"ts": time.time(),
+                            "package": snap.get("package"),
+                            "activity": snap.get("activity"),
+                            "nodes": snap.get("nodes", []),
+                            "dump_seconds": 0})
+            labels = [n.get("label") or n.get("t", "")
+                      for n in snap.get("nodes", [])]
+            print(f"[{time.strftime('%H:%M:%S')}] "
+                  f"{snap.get('package')}: "
+                  + " | ".join([x for x in labels if x][:15]))
+    else:
+        f.write(b'{"cmd":"snapshot"}\n')
+        line = f.readline()
+        snap = json.loads(line)
+        nodes = [{"label": (n.get("label") or n.get("t")
+                            or n.get("d", ""))[:120],
+                  "class": n.get("c", ""),
+                  "clickable": bool(n.get("k")),
+                  "editable": bool(n.get("e")),
+                  "bounds": n.get("b", [0, 0, 0, 0]),
+                  "center": [(n.get("b", [0, 0, 0, 0])[0]
+                              + n.get("b", [0, 0, 0, 0])[2]) // 2,
+                             (n.get("b", [0, 0, 0, 0])[1]
+                              + n.get("b", [0, 0, 0, 0])[3]) // 2]}
+                 for n in snap.get("nodes", [])]
+        out = {"ts": time.time(), "package": snap.get("package"),
+               "activity": snap.get("activity"), "nodes": nodes,
+               "dump_seconds": 0}
+        _save_snapshot(out)
+        _print_snapshot(out)
+    s.close()
+
+
+def cmd_uia(st, filt=None):
+    nodes = _uia_nodes(st)
+    shown = 0
+    for n in nodes:
+        label = n["text"] or n["desc"]
+        if filt and filt not in label:
+            continue
+        if not label and not n["clickable"]:
+            continue
+        x1, y1, x2, y2 = n["bounds"]
+        print(f"{n['class']:16s} [{label}] bounds={x1},{y1}-{x2},{y2} "
+              f"center={n['center'][0]},{n['center'][1]}"
+              f"{' clickable' if n['clickable'] else ''}")
+        shown += 1
+    print(f"-- {shown} elements shown, {len(nodes)} total")
+
+
+def cmd_tap_text(st, text):
+    snap = _snapshot(st)
+    _save_snapshot(snap)
+    hits = [n for n in snap["nodes"] if text in n["label"]]
+    if not hits:
+        raise RuntimeError(f"no element containing {text!r} on screen")
+    hits.sort(key=lambda n: (not n["clickable"], len(n["label"])))
+    n = hits[0]
+    cx, cy = n["center"]
+    shell(st, f"input tap {cx} {cy}")
+    print(f"tapped [{n['label']}] at {cx},{cy}")
+
+
+def cmd_shell(st, cmd):
+    print(shell(st, cmd, timeout=120), end="")
+
+
+# -------------------------------------------------------------------- main
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("pair"); p.add_argument("target"); p.add_argument("code")
+    p = sub.add_parser("connect"); p.add_argument("port", nargs="?")
+    sub.add_parser("status")
+    p = sub.add_parser("shot"); p.add_argument("out", nargs="?")
+    p.add_argument("--jpg", action="store_true",
+                   help="half-size JPEG instead of PNG")
+    p = sub.add_parser("see"); p.add_argument("filter", nargs="?")
+    p.add_argument("--cached", action="store_true",
+                   help="read state file instantly, no fresh dump")
+    sub.add_parser("state")
+    sub.add_parser("screen")
+    p = sub.add_parser("find"); p.add_argument("text")
+    p = sub.add_parser("wait-text"); p.add_argument("text")
+    p.add_argument("seconds", nargs="?", default=30)
+    p = sub.add_parser("watch"); p.add_argument("interval", nargs="?",
+                                                default=0)
+    p = sub.add_parser("eyes"); p.add_argument("mode", nargs="?",
+                                               default="snapshot",
+                                               choices=["snapshot",
+                                                        "watch"])
+    p = sub.add_parser("click"); p.add_argument("x"); p.add_argument("y")
+    p = sub.add_parser("swipe")
+    for a in ("x1", "y1", "x2", "y2"):
+        p.add_argument(a)
+    p.add_argument("ms", nargs="?", default=300)
+    p = sub.add_parser("type"); p.add_argument("text")
+    p = sub.add_parser("key"); p.add_argument("name")
+    p = sub.add_parser("open"); p.add_argument("name")
+    sub.add_parser("windows")
+    p = sub.add_parser("uia"); p.add_argument("filter", nargs="?")
+    p = sub.add_parser("tap-text"); p.add_argument("text")
+    p = sub.add_parser("shell"); p.add_argument("command")
+    sub.add_parser("install-ime")
+    sub.add_parser("ime-restore")
+    p = sub.add_parser("_forward")  # internal detached forwarder
+    p.add_argument("local_port", type=int); p.add_argument("host")
+    p.add_argument("remote_port", type=int)
+    args = ap.parse_args()
+
+    if args.cmd == "_forward":
+        run_forwarder(args.local_port, args.host, args.remote_port)
+        return
+    st = load_state()
+    try:
+        if args.cmd == "pair":
+            cmd_pair(st, args.target, args.code)
+        elif args.cmd == "connect":
+            cmd_connect(st, args.port)
+        elif args.cmd == "status":
+            cmd_status(st)
+        elif args.cmd == "shot":
+            cmd_shot(st, args.out, jpg=args.jpg)
+        elif args.cmd == "see":
+            cmd_see(st, args.filter, cached=args.cached)
+        elif args.cmd == "state":
+            cmd_state(st)
+        elif args.cmd == "screen":
+            cmd_screen(st)
+        elif args.cmd == "find":
+            cmd_find(st, args.text)
+        elif args.cmd == "wait-text":
+            cmd_wait_text(st, args.text, args.seconds)
+        elif args.cmd == "watch":
+            cmd_watch(st, args.interval)
+        elif args.cmd == "eyes":
+            cmd_eyes(st, args.mode)
+        elif args.cmd == "click":
+            cmd_click(st, args.x, args.y)
+        elif args.cmd == "swipe":
+            cmd_swipe(st, args.x1, args.y1, args.x2, args.y2, args.ms)
+        elif args.cmd == "type":
+            cmd_type(st, args.text)
+        elif args.cmd == "key":
+            cmd_key(st, args.name)
+        elif args.cmd == "open":
+            cmd_open(st, args.name)
+        elif args.cmd == "windows":
+            cmd_windows(st)
+        elif args.cmd == "uia":
+            cmd_uia(st, args.filter)
+        elif args.cmd == "tap-text":
+            cmd_tap_text(st, args.text)
+        elif args.cmd == "shell":
+            cmd_shell(st, args.command)
+        elif args.cmd == "install-ime":
+            cmd_install_ime(st)
+        elif args.cmd == "ime-restore":
+            cmd_ime_restore(st)
+    except Exception as e:
+        print(f"phone.py error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

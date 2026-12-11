@@ -1,0 +1,286 @@
+# 尾麟实际控制
+
+通过 Tailscale（尾麟）组网，让云端 AI Agent 实际控制一台 Windows 电脑和一台安卓手机：看屏幕、点界面、打字、开应用、发消息。不是远程桌面串流，是结构化控制——界面元素树（UI Automation / UIAutomator）优先，坐标点击兜底，截图只作验证。
+
+本仓库记录 2026-12-11 凌晨一夜的完整构建过程。协作模式贯穿全程：**人提出想法和要求，AI 设计并构建技术，实测验证，错误日志与修复一并留档。** 每个组件按同一条链记录：需求 → 技术设计 → 实现 → 错误日志与修复 → 实测验证。
+
+## 目录结构
+
+```
+weilin-actual-control/
+├── README.md                  # 本文档：架构、构建实录、错误日志附录
+├── docs/
+│   ├── tailscale-setup.md     # 尾麟下载/登录/批准/验在线全流程
+│   └── platforms/
+│       ├── windows.md         # Windows 分支（已实测）
+│       ├── android.md         # 安卓分支（已实测，眼睛构建中）
+│       ├── iphone.md          # iPhone 分支（能力边界，操控不可行）
+│       └── macos.md           # Mac 分支（设计完成，未实测）
+├── devices/
+│   └── README.md              # 设备注册表与新设备接入清单
+├── pc-control/
+│   ├── pc.py                  # Windows 控制 CLI，一条命令一个动作
+│   ├── install-agent.py       # 常驻 Agent 安装/卸载/状态（幂等）
+│   ├── agent/
+│   │   └── muse-pc-agent.ps1  # 常驻 Agent（PowerShell，桌面会话内隐藏运行）
+│   └── SKILL.md               # Agent 操作手册（坑位与规则）
+└── phone-control/
+    ├── phone.py               # 安卓控制 CLI，接口与 pc.py 对齐
+    └── SKILL.md               # Agent 操作手册（坑位与规则）
+```
+
+## 平台分支总览
+
+| 分支 | 状态 | 文档 |
+|---|---|---|
+| Windows | 已构建并实测；常驻 Agent 真机延迟待电脑重连补测 | [docs/platforms/windows.md](docs/platforms/windows.md) |
+| 安卓 | 已构建并实测；结构化眼睛构建中 | [docs/platforms/android.md](docs/platforms/android.md) |
+| iPhone | iOS 沙盒禁止远程操控；定位为数据/通知端，不做虚假承诺 | [docs/platforms/iphone.md](docs/platforms/iphone.md) |
+| Mac | 与 Windows 同构的设计完成，未实测，跑通步骤已列明 | [docs/platforms/macos.md](docs/platforms/macos.md) |
+
+尾麟下载、登录、设备批准、在线验证的完整流程见 [docs/tailscale-setup.md](docs/tailscale-setup.md)；后续新增被控设备按 [devices/README.md](devices/README.md) 的注册表与接入清单扩展。
+
+## 总体架构
+
+```mermaid
+flowchart LR
+    subgraph Cloud["云端 VM（AI Agent 所在）"]
+        A["pc.py / phone.py<br/>一条命令一个动作"]
+    end
+    subgraph Tailnet["Tailscale 私有网"]
+        T["加密隧道<br/>仅出站 TCP"]
+    end
+    subgraph PC["Windows 电脑"]
+        S["OpenSSH Server<br/>防火墙仅放行尾麟网段"]
+        G["常驻 Agent<br/>桌面会话 · 127.0.0.1:8765"]
+        W["微信 / Steam / Chrome<br/>UIA 元素树"]
+    end
+    subgraph Phone["安卓手机"]
+        D["无线调试 ADB<br/>配对后免重复配对"]
+        M["微信小号等应用<br/>UIAutomator 元素树"]
+    end
+    A --> T --> S --> G --> W
+    A --> T --> D --> M
+```
+
+设计约束（实测确认，非假设）：
+
+- 云端 VM 的 Tailscale 客户端只能出站 TCP（经运行时代理 CONNECT），不能做出口节点、不接受入站、不托管服务。因此所有通道都是 VM 主动拨出：SSH 到电脑、ADB 到手机。
+- 电脑端 SSH 只对尾麟网段 `100.64.0.0/10` 开放，公网不可达；密钥认证。
+- 手机端 ADB 不支持 HTTP 代理，`phone.py` 内置本地 TCP 转发器，经尾麟隧道中继到手机无线调试端口。
+- 控制面与数据面分离：动作是结构化命令（点击坐标 / 元素名 / 文本），回执是结构化结果；截图 PNG 只在需要人眼验证时传输。
+
+---
+
+## 组件一：尾麟组网
+
+**需求。** 云端 Agent 要能直达家里的电脑，不走公网暴露、不靠截图人工转达。
+
+**技术设计。** 电脑、手机、云端 VM 加入同一 tailnet。VM 以客户端身份入网，只出站。
+
+**实现。** 电脑先入网；VM 发现自己挂在另一个 tailnet 上（管理台里看不见、peer 列表为空），执行 `down` 擦除身份后重新 `up`，生成设备批准链接，管理员批准后入网，能看到电脑与其它节点。
+
+**错误日志与修复。**
+
+| 现象 | 原因 | 修复 |
+|---|---|---|
+| VM 在线但看不到任何 peer，管理台无此设备 | VM  enrolled 在错误的 tailnet | `down` 后重新 `up`，走设备批准链接入网 |
+| 把 admin invite 链接当设备入网链接 | invite 是邀请人加入 tailnet，设备入网走 `up` 的批准链接 | 区分两种链接，设备只用批准链接 |
+| 后半夜电脑突然不可达，`proxy closed during CONNECT` / `Connection closed by UNKNOWN port 65535` | 电脑端 Tailscale 掉线（管理台灰点），不是 VM 侧故障；VM 重入网后仍不可达，证伪了 VM 侧假设 | 以管理台在线状态（绿点/灰点）为第一判据；电脑端重新打开 Tailscale 开关 |
+
+**实测验证。** 入网后 peer 列表可见电脑与手机；后续 SSH、ADB 全部经尾麟隧道完成，公网零暴露。尾麟偶发绕中继（DERP）时延迟明显上升，应对是减少往返次数（见组件四常驻 Agent），以及排查直连。
+
+---
+
+## 组件二：电脑端 SSH 通道
+
+**需求。** 「你现在操控我的电脑打开一下 Steam」——组网只是路，还需要一扇门。
+
+**技术设计。** Windows OpenSSH Server + 密钥认证 + 防火墙网段限制。探测先行：对电脑的 22/3389/80/443/3000/8080 端口逐个试连，全部超时，确认无任何服务监听后再装。
+
+**实现。** 两条安装路线，第一条失败后切换：
+
+1. 系统路线：`Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0`（DISM 在线下载组件）。
+2. GitHub 路线：从 PowerShell/Win32-OpenSSH 官方仓库取最新 release 的 `OpenSSH-Win64.zip`，解压到 `C:\Program Files\OpenSSH`，运行自带 `install-sshd.ps1`，启动 sshd 并设自启，建防火墙规则 `OpenSSH-Server-In-TCP` 且 `RemoteAddress` 限定 `100.64.0.0/10`，VM 公钥写入 `C:\ProgramData\ssh\administrators_authorized_keys` 并收紧 ACL（仅 Administrators 与 SYSTEM）。
+
+**错误日志与修复。**
+
+```
+The requested operation requires elevation
+```
+第一次在非管理员窗口执行，整串命令级联失败。修复：管理员窗口重跑。
+
+```
+Operation Running [oooooo
+```
+DISM 下载进度 5 分钟以上无任何推进。修复：放弃系统路线，改 GitHub 官方 zip 路线，一次成功，安装脚本输出 `sshd and ssh-agent services successfully installed`。
+
+```
+Input redirection is not supported
+```
+SSH 会话里 `timeout /t ... >nul` 直接报错。修复：延时放在本地做，不在远端 shell 里等。
+
+**实测验证。** SSH 登录成功，`whoami` 返回电脑主机名与用户；sshd 自启；防火墙仅尾麟网段可达。
+
+---
+
+## 组件三：桌面会话 GUI 自动化
+
+**需求。** 不只是跑命令，要真正操作图形界面：打开 Steam、打开微信发消息、甚至让电脑自己给 AI 发一条消息。
+
+**技术设计。** 三个关键机制：
+
+1. **会话隔离绕过**：SSH 登录落在 session 0，GUI 程序在那里启动对桌面用户不可见。用一次性计划任务 `schtasks /create ... /it`（interactive）在用户桌面会话（Console session 1）启动程序，启动后删除任务。
+2. **UI Automation 优先**：按元素名定位（Chrome 聊天输入框是名为「消息」的 Edit 控件；微信有「进入微信」等命名按钮），`SetFocus` / `InvokePattern` 直接作用于元素，不依赖坐标。坐标点击为兜底，坐标从当次截图读取。
+3. **中文输入走剪贴板**：保存原剪贴板 → `Set-Clipboard` → `SendKeys ^v` 粘贴 → 恢复原剪贴板。脚本本体以 base64 投递到电脑临时目录再执行，避开 cmd.exe 的引号与编码吞噬。
+
+**实现。** PowerShell 脚本经 SSH 以 base64 写入 `%TEMP%`，计划任务在桌面会话隐藏运行，结果文件读回。截图用 `System.Drawing` 的 `CopyFromScreen`；点击用 user32 `SetCursorPos` + `mouse_event`。
+
+**错误日志与修复。**
+
+| 现象 | 原因 | 修复 |
+|---|---|---|
+| SSH 里启动的 GUI 程序「没反应」 | 程序落在 session 0，桌面上看不见 | 计划任务 `/it` 进桌面会话；以进程所在 Session 名为 Console 为验收标准 |
+| 截图只有 1707×1067，聊天输入框永远截不到，点击坐标全偏 | 显示缩放 150%，PowerShell 非 DPI 感知时拿到逻辑分辨率，坐标差 1.5 倍 | 脚本头先 `SetProcessDPIAware()`，截图与坐标统一为物理像素 2560×1600 |
+| 为找输入框把浏览器弄成全屏 + 67% 缩放 | DPI 误判下的连环试探 | 定位改走 UIA 后不再需要；动过的窗口状态必须恢复（F11 退出全屏、Ctrl+0 恢复缩放）写进操作规则 |
+| `WScript.Shell.AppActivate("微信")` 返回 False，窗口拉不到前台 | AppActivate 按标题匹配不可靠，目标窗口在 Chrome 后面时失效 | 按窗口句柄激活：标题子串或进程名匹配 → 最小化则恢复 → `AttachThreadInput` + `SetForegroundWindow` → `GetForegroundWindow` 验真才算成功 |
+| 微信登录按钮 UIA `Invoke` 无效 | 该按钮 Invoke 后未进入登录流程 | 物理坐标点击（1280, 927）成功，界面进入「正在进入」后完成登录 |
+| 群聊第一条消息没发出去，第二条发了 | 粘贴时输入框焦点未稳定 | 点击后留足等待再粘贴；发送后截图验绿泡泡落地，缺失则补发 |
+| 单引号里写 `$env:USERPROFILE` 写文件失败，报路径格式不支持 | 单引号字符串不展开变量 | 用 `Join-Path $env:USERPROFILE 'Desktop\...'` 拼接路径 |
+
+**实测验证。**
+
+- Steam 远程打开：进程验证在 Console 会话，窗口出现在桌面。
+- 电脑给 AI 发消息：UIA 定位 Chrome 聊天输入框 → 聚焦 → 粘贴 → 回车，消息「卧槽，我是你的电脑，我自己给你发消息了」真实到达云端会话，闭环成立。
+- 微信：远程打开、点击「进入微信」完成登录，给自己发送「卧槽，我是你的电脑，我在微信上给你发消息了」，并在群聊中回复两条，截图逐条验绿泡泡。
+- UIA 元素树：微信窗口一次读出 176 个元素，矩形坐标为物理像素。
+- 桌面文件投递：文本文件写入桌面并在记事本中打开展示。
+
+---
+
+## 组件四：PC 控制工具箱与常驻 Agent
+
+**需求。** 「把这些副本全部打通直接复用」「不弹命令框」「速度加快一点，就像你自己控制云端浏览器一样」。三个明确指标：可复用、无窗口闪烁、低延迟。
+
+**技术设计。** 两层：
+
+1. **工具箱层** `pc.py`：一条命令一个动作（shot / click / type / key / open / windows / activate / uia / focus-edit / invoke / ps / ssh / batch），计划任务舞步、base64 投递、DPI 处理、清理全部内建。缺点是每动作多次 SSH 往返，实测 15–45 秒。
+2. **常驻 Agent 层**：PowerShell Agent 隐藏运行在桌面会话，登录自启，只监听 `127.0.0.1:8765`；`pc.py` 经一条持久 SSH 隧道连接，行分隔 JSON 协议 + 共享令牌（两端文件均收紧权限，令牌永不打印）。程序集与 UIA 对象常驻预热，动作在进程内执行。Agent 不可用时自动回退工具箱层；Agent 明确报错（元素不存在等）不回退，避免掩盖真实错误。选 PowerShell 而非 Python：电脑端零安装依赖，UIA / 剪贴板 / SendKeys 均为原生能力。
+
+**无窗口保证。** 计划任务不直接拉 PowerShell，改拉 `wscript.exe` 执行临时 .vbs，内部 `WScript.Shell.Run cmd, 0, False`（窗口样式 0 = SW_HIDE），控制台创建即隐藏。唯一允许出现的窗口是用户要求打开的应用本身。
+
+**错误日志与修复。**
+
+```
+（现象）每次操控，桌面闪过一个命令窗口
+```
+`powershell.exe -WindowStyle Hidden` 从计划任务直接启动仍会闪一帧控制台。修复：wscript + SW_HIDE 启动链，控制台永不出现。此为硬性要求，写进操作手册防回归。
+
+**实测验证。**
+
+- 工具箱层：截图 2560×1600 PNG、窗口列表、激活微信、微信 UIA 树均实测通过。
+- 常驻 Agent 层：本地 mock Agent 测试全过，单动作墙钟 70–230ms（含 Python 启动），5 动作批量 100ms。**如实标注：这是 mock 数字，不是真机数字。** 构建期间电脑尾麟掉线（约 02:49 起不可达），真机安装与延迟实测待电脑重连后补跑，届时以 `PC_TIMING=1` 输出为准回填本文档。
+
+---
+
+## 组件五：安卓手机控制
+
+**需求。** 安卓小号手机同样纳入控制：远程点屏、打字、开微信小号。并且明确要求手机版副本与 Windows 版同构。
+
+**技术设计。** 手机入尾麟 + 开发者选项无线调试 + ADB。ADB 不支持 HTTP 代理，`phone.py` 内置本地 TCP 转发器，经尾麟隧道中继到手机无线调试端口；转发目标变化自动检测并重启转发器。配对一次后免重复配对；连接端口在重启/开关无线调试后变化，只需更新端口。中文输入走 ADBKeyboard 广播（`input text` 不支持中文），安装前须机主同意，用完恢复原键盘。
+
+**实现。** `phone.py` 15 个子命令与 `pc.py` 对齐：pair / connect / status / shot / click / swipe / type / key / open / windows / uia / tap-text / shell / install-ime / ime-restore。ADB 本体（platform-tools）随工具持久存放。
+
+**错误日志与修复。**
+
+```
+error: protocol fault (couldn't read status message): Success
+```
+首次配对失败。配对码与端口均有效、对话框未关的情况下原样重试，成功：
+
+```
+Successfully paired to 127.0.0.1:<local-port> [guid=adb-...]
+```
+
+```
+screencap did not return a PNG (screen off/locked?)
+```
+屏幕实际亮着。根因是截图输出前混入警告行，破坏了 PNG 头校验：
+
+```
+[Warning] Multiple displays were found, but no display id was specified!
+```
+修复：截取输出中 PNG 签名之后的数据。修复后截图成功，1260×2800，约 172KB。
+
+| 现象 | 原因 | 修复 |
+|---|---|---|
+| 管理台里手机是灰点，云端看不到设备 | 尾麟装了登了但没打开连接开关 | 打开 App 内连接开关并允许 VPN 权限，变绿即入网 |
+| `open 微信` 后微信没来到前台，仍停在设置页 | 国产 ROM 后台启动界面限制 | 待解：尝试显式组件启动 / 后台弹出界面权限，以 UI 树而非截图验证前台应用 |
+| 一次截图 60 秒超时 | 尾麟绕中继时链路抖动 | 有界重试；截图降级为兜底手段（见组件六） |
+
+**实测验证。** 配对成功；连接成功，设备为安卓 16，电量 92%；截图 1260×2800 验证通过，画面确认「当前已连接」。构建期 mock 测试 8/8（转发器回环、隧道 CONNECT 格式、UIA XML 解析、键码/包名映射、ADB 二进制可用）。
+
+---
+
+## 组件六：「眼睛」——结构化屏幕共享（进行中）
+
+**需求。** 「能不能建个眼睛，不要只通过截图来进行视觉化控制手机？这样感觉很笨，还会产生大量的截图文件，磁盘又满了。」「就是全程视觉结构共享屏幕的那种意思。」
+
+**技术设计。** 视觉主通道从像素切换为结构：
+
+1. **结构层（已具备）**：UIAutomator 元素树——每个元素的文字、描述、类型、边界、可点击性。按文字找按钮、点完等待目标文字出现，全程零截图。单次 dump 实测约 1–3 秒。
+2. **常驻眼睛层（构建中）**：手机内无障碍服务 Agent，界面结构变化事件驱动推送，经尾麟 socket 实时同步到云端；云端维护最新屏幕结构状态，任何命令可即时读取当前界面，无需新鲜 dump。
+3. **截图降级为兜底**：仅在结构层失明时使用（游戏、视频、Canvas 类界面）；单个滚动临时文件反复覆盖，不囤积，磁盘占用恒定。
+
+**状态。** 如实标注：结构层命令（uia / tap-text）已随 `phone.py` 交付；常驻眼睛层构建中，完成与实测数字以回填为准，不预支结论。PC 侧同理：UIA 元素树已是主通道，截图只作验证。
+
+---
+
+## 安全说明
+
+- 电脑 SSH：密钥认证，防火墙仅放行尾麟网段 `100.64.0.0/10`，公网不可达；`administrators_authorized_keys` ACL 仅 Administrators 与 SYSTEM。
+- 常驻 Agent：只监听本机回环，经 SSH 隧道访问；共享令牌两端文件收紧权限，永不打印、永不入仓库。
+- 手机 ADB：无线调试配对制，未配对设备无法连接；连接端口随机轮换。
+- 本仓库已清洗：无真实姓名、无用户名、无设备 IP、无邮箱、无令牌/密钥、无配对码、无群成员信息。代码中的 `<pc-tailnet-ip>`、`<phone-tailnet-ip>`、`<windows-user>` 为占位符，使用时替换为自己的值。
+- 代发消息仅在机主明确要求时执行，口述内容原样发送；后台操控全程静音；动过的窗口/键盘状态事后恢复。
+
+## 复现步骤（概要）
+
+1. 电脑、手机、云端机器加入同一 tailnet，管理台确认全部绿点在线。
+2. 电脑装 OpenSSH Server（GitHub Win32-OpenSSH 路线），防火墙限定尾麟网段，写入云端公钥。
+3. 云端配置 SSH 经尾麟隧道连接，验证登录与 `whoami`。
+4. 使用 `pc-control/pc.py`：先 `windows`、`shot` 只读验证，再 `open` / `activate` / `uia` 逐步放开动作；需要低延迟时跑 `install-agent.py install` 装常驻 Agent。
+5. 手机开开发者选项与无线调试，配对码配对后 `phone.py connect <连接端口>`，`status` / `shot` / `uia` 只读验证。
+6. 中文打字：PC 走剪贴板粘贴；手机装 ADBKeyboard（须机主同意），用完恢复原键盘。
+
+## 性能数据汇总（仅实测）
+
+| 项目 | 数字 | 条件 |
+|---|---|---|
+| PC 工具箱单动作 | 15–45 秒 | 多次 SSH 往返，尾麟链路 |
+| PC 常驻 Agent 单动作 | 70–230ms 墙钟，5 动作批量 100ms | 本地 mock，真机待补测 |
+| PC 截图 | 2560×1600 PNG | DPI 感知开启后 |
+| PC UIA 元素树 | 微信窗口 176 个元素 | 单次读取 |
+| 手机截图 | 1260×2800，约 172KB | 无线调试 ADB |
+| 手机 UIA dump | 约 1–3 秒 | UIAutomator |
+| 手机工具 mock 测试 | 8/8 通过 | 构建期 |
+
+## 附录：错误日志索引
+
+正文各组件已内嵌完整错误与修复，此处仅索引便于检索：
+
+- `The requested operation requires elevation` → 组件二
+- DISM `Operation Running [oooooo` 长时间无推进 → 组件二
+- `Input redirection is not supported` → 组件二
+- session 0 GUI 不可见 → 组件三
+- DPI 逻辑/物理分辨率坐标偏差 1.5 倍 → 组件三
+- `AppActivate` 返回 False → 组件三
+- `-WindowStyle Hidden` 仍闪控制台 → 组件四
+- `proxy closed during CONNECT` / 电脑灰点掉线 → 组件一
+- `error: protocol fault (couldn't read status message)` → 组件五
+- screencap 警告行污染 PNG 头 → 组件五
+- 国产 ROM 后台启动应用不到前台 → 组件五（待解）
+
+## 许可
+
+MIT
