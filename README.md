@@ -2,7 +2,7 @@
 
 ![version](https://img.shields.io/badge/version-v1.1.0-blue) ![license](https://img.shields.io/badge/license-MIT-green)
 
-通过 Tailscale（尾麟）组网，让云端 AI Agent 实际控制一台 Windows 电脑和一台安卓手机：看屏幕、点界面、打字、开应用、发消息。不是远程桌面串流，是结构化控制——界面元素树（UI Automation / UIAutomator）优先，坐标点击兜底，截图只作验证。
+通过 Tailscale（尾麟）组网，让云端 AI Agent 实际控制一台安卓手机（Windows 电脑模块已构建、当前停用为可选模块）：看屏幕、点界面、打字、开应用、发消息。不是远程桌面串流，是结构化控制——界面元素树（UI Automation / UIAutomator）优先，坐标点击兜底，截图只作验证。
 
 本仓库记录 2026-12-11 凌晨一夜的完整构建过程。协作模式贯穿全程：**人提出想法和要求，AI 设计并构建技术，实测验证，错误日志与修复一并留档。** 每个组件按同一条链记录：需求 → 技术设计 → 实现 → 错误日志与修复 → 实测验证。
 
@@ -44,7 +44,7 @@ weilin-actual-control/
 
 | 分支 | 状态 | 文档 |
 |---|---|---|
-| Windows | 已构建并实测；常驻 Agent 真机延迟待电脑重连补测 | [docs/platforms/windows.md](docs/platforms/windows.md) |
+| Windows | 已构建并实测；**当前停用（可选模块，2026-12-12 机主令只控制安卓机）**，常驻 Agent 真机延迟未实测 | [docs/platforms/windows.md](docs/platforms/windows.md) |
 | 安卓 | 已构建并实测；常驻眼睛已装并开，速度第一档 | [docs/platforms/android.md](docs/platforms/android.md) |
 | iPhone | iOS 沙盒禁止远程操控；定位为数据/通知端，不做虚假承诺 | [docs/platforms/iphone.md](docs/platforms/iphone.md) |
 | Mac | 与 Windows 同构的设计完成，未实测，跑通步骤已列明 | [docs/platforms/macos.md](docs/platforms/macos.md) |

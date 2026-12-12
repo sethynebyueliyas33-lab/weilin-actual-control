@@ -187,3 +187,16 @@ Put a file on his desktop and open it in front of him:
 python3 $PC ps "[IO.File]::WriteAllText((Join-Path \$env:USERPROFILE 'Desktop\提示词.txt'),'内容',(New-Object Text.UTF8Encoding(\$false)))"
 python3 $PC open "notepad.exe"   # then activate + type, or open the file via ps Start-Process
 ```
+
+## 2026-12-12 状态：可选模块，当前停用
+
+- 本项目当前只控制安卓机；Windows 控制已停用：
+  bootstrap 停用标记、守护不探 PC、队列清空，
+  机主说恢复才解除。工具保留，不删除。
+- 入口被挡分型（重新启用时用）：机器在线+tailnet 通+
+  22 超时（非拒绝）= 防火墙丢包。典型坑：OpenSSH Server
+  只勾专用，tailnet 网卡属公用 profile。排查顺序：
+  服务正在运行→允许应用专用+公用→高级防火墙入站规则
+  配置文件勾公用。详见 manuals/troubleshooting.md。
+- 常驻 Agent 真机延迟仍未实测（只有 mock 数据），
+  重新启用后先真机验无窗口启动与速度再写结论。

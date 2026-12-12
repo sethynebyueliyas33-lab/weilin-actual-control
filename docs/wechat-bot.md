@@ -359,3 +359,123 @@ Agent，原文+链接无损，处理完直接回复。协议客户端
 结论：多账户时先确认实例归属账户再登录；最高权限
 IAM + 记住登录为机主定规。凭据只进安全储存，不进
 聊天与仓库。
+
+## 持续升级修复日志（不断联铁律）
+
+机主定规：升级修复全程不断联、不影响正常使用；守护/容器
+先保活再切换，手机操作避开正在用的窗口，静音不弹，
+可能断联的操作先备回滚路。
+
+| 项 | 实测 | 处置 |
+|---|---|---|
+| agent-wechat 登录 | 容器日志停在 `login_phone_confirm` 循环步进 | 等机主手机确认，不重启容器保住会话 |
+| 悉尼机磁盘 | 6.8G 用 95%，剩 393M；Docker 2.3G、/usr 2.7G | journal 压至 20M、删临时截图；扩盘到 16G 需机主批（花钱） |
+| 安卓 ADB | DOWN，守护重试 connect | 与手机任务单驱动协调，不双占 |
+| 电脑 SSH | 离线（Tailscale 未连） | 守护盯恢复即报 |
+| wx-bot muse | expired 需扫码，xiaohao 正常 | 报机主扫码，不动 xiaohao |
+
+## 扩盘实录（2026-12-11）
+
+EBS 卷 8→16 GiB（控制台 Modify volume，在线），SSH 在线扩：`growpart /dev/nvme0n1 1`（CHANGED size 14677983→31455199 扇区）+ `resize2fs /dev/nvme0n1p1`（on-line resizing，3931899 个 4k 块）。结果 df：6.8G/95%/剩 386M → 15G/44%/剩 8.2G。不断联不重启，Hysteria2 进程与 agent-wechat 容器（Up 30 分钟）全程存活。注：扩盘期间机器 load 曾冲到 48，SSH 明显变慢，systemctl 查询超时，进程级探活（pgrep/docker ps）可靠。
+
+## 2026-12-11 登录崩溃根因与 swap 修复 + Termux 登悉尼
+
+- 现象：扫码/确认登录成功进 chat 后约 2 分钟 WeChat 进程崩溃，health monitor 重启后回到 logged_out（LoginAccount），反复三次。
+- 根因：t3.micro 909MB 内存、无 swap，WeChatAppEx 多进程反复拉起，load 冲 16-48，a11y 超时。
+- 修复：加 2G swapfile（fstab 持久化），swap 吸收约 600MB 后 load 回落 0.4-0.9；重新 auth login，手机微信2点确认，auth status 保持 logged in；chats find/messages list 读到好友历史与链接，messages send 成功——云端收发端到端通。
+- 安卓 Termux：官方 v0.118.3 arm64；中继 adb push 约 0.5MB/s；pm install 须放 /data/local/tmp（/sdcard fuse 被 SELinux 拒）；vivo 拦截点继续安装；pkg install openssh 10.6p2（镜像慢）；手机生成 ed25519 密钥，公钥经 /sdcard 导出加进服务器 authorized_keys，Termux 内 SSH 登录 whoami/hostname 截图验。
+
+## 2026-12-11 KK 云端消息桥接通（Muse 整个接入微信）
+
+- 现象：云端已登录、好友消息进数据库，但机主发消息无人回。
+- 根因：只有登录和收发 API，没有事件→agent 桥；消息躺在 daemon 数据库里没人轮询唤醒。
+- 修复：VM 侧 `kk_cloud.py`（SSH ControlMaster 复用连接，token 只在悉尼机本地读）轮询 daemon API：`GET /api/chats` 增量比对 lastMsgLocalId，新消息 `GET /api/messages/<chatId>` 取原文+链接，`POST /api/messages/send {chatId,text}` 回复。接入既有 hook（5 秒一轮）作云端主通道，wake 微信小助手侧聊直接执行、回复回 KK 窗口；ClawBot 与真机通知降为兜底，云端已回不重复。
+- 坑：`GET /api/status` 的 loginState 显示 logged_out 不可信，登录态以 `GET /api/status/auth` 为准。
+- 实测：机主 09:04 CST 两条消息云端已收，桥接通后回复送达；云端 poll 暖连接约 0.8-1.4s，send 约 5.3s（容器内 UI 发送），hook 一轮约 4.3s。带链接消息原文含完整 URL 无损（历史群邀请链接验证），实时链接轮待机主发一条验。
+- 守护：weilin-guard 新增 kk_cloud_login 检查（180s，掉线告警不重启容器保会话）。尾麟状态只走 CLI，不弹确认卡。
+
+## 2026-12-11 升级 agent-wechat native 4.6.0（最新版全功能接入）
+
+机主令：去 GitHub 找微信最新版本放库里、所有最新功能全部接入。
+上游 thisnick/agent-wechat（https://github.com/thisnick/agent-wechat），
+镜像 ghcr.io/thisnick/agent-wechat-native:latest = 4.6.0
+（revision 49e1525，与上游 main 一致；正式 release v4.5.0）。
+
+- 现状查清：云端跑的是旧版 v2.4.1，4.6.0 镜像早已拉到悉尼机未切。
+- 升级：停容器 → 备份 data 卷 + profile + compose/server.toml
+  （悉尼 ~/kk-backup-20261211-pre460，data 20M / profile 120M）→
+  旧容器改名 agent-wechat-native-241-rollback 保留 →
+  同参数（host 网络、uid 10001、只读 rootfs、台湾出口 machine-id、
+  token secret 挂载）起 latest 容器。compose.yaml 已改 latest。
+  本机无 docker compose 插件，手动 docker run 重建，参数与 compose 一致。
+- 结果：daemon ready，账号自动 reconnecting → online，免扫码；
+  kk_cloud.py status logged_in，chats/messages 正常。
+- 全功能面（wx CLI，kk_cloud.py wx 直通）：messages（文本/引用/@/撤回/
+  拍一拍/图/文件/视频/语音/链接卡/音乐卡/名片/群接龙/转发/公众号文章
+  抽 Markdown）、stickers（Saved 表情包列表/发送/保存/官方包）、
+  moments（朋友圈读/赞/评论/发帖/下载）、favorites（收藏/标签/笔记）、
+  chats（置顶/免打扰/折叠/已读）、contacts（备注/隐私/标签/好友请求）、
+  groups（建群/改名/公告/成员/群昵称/二维码）、calls（语音视频通话）、
+  transfers（待收转账列表）、events（事件流）、media-jobs。
+  kk_cloud.py 新增 file/video/share/music/pat/recall/wx 命令。
+- 实测：version 4.6.0；stickers list 读到 2 个 Saved 表情；
+  moments list --limit 1 读到机主朋友圈视频帖；
+  favorites list 报 profile_unavailable（409，待同步后复验，不假装通）。
+- 坑：升级可改 data 格式、旧版打不开新 data，回滚必须连备份一起恢复，
+  不能只切回旧镜像。掉线规矩不变：不发二维码，报机主手机点登录。
+
+## 2026-12-12 云端运维实录（改名/头像/掉线分型/群发送）
+
+### 改昵称与头像：云端做不到，必须走安卓机本地
+
+- 事实：agent-wechat native 的 wx CLI 没有自改昵称/头像命令，云端无 GUI。
+  资料变更只能在安卓机微信本地完成，云端负责回读核验。
+- 实测流程（2026-12-12 两次成功）：头像图推到手机相册
+  （`adb push` 到 `/sdcard/Pictures/` + 媒体库扫描广播）→ 微信
+  「我」→ 个人资料 → 名字改名保存 / 头像从相册选图 → 裁剪确认 →
+  双验：云端 `contacts lookup <self-id>` 的 `displayName` 已更新，
+  且个人资料页截图显示新头像。只验一边不算完成。
+- 错误日志：输入法组字状态下 ASCII 名字不会直接落进输入框，
+  需点选候选词确认后再保存；保存前截图核对名字原文。
+- 边界：只改小号自己的昵称和头像，不动签名、微信号，不发消息，
+  不动大号。改名前先确认当前账号是小号再动手。
+
+### 掉线分型：出口故障 ≠ 真掉线（铁律）
+
+- 出口故障：云端机到微信服务器的网络出口断时，登录态是「未知」，
+  不是掉线。此时绝不误报「点一下登录」；发送进队列不丢，
+  出口恢复后自动重发并补回断线期间消息。
+- 真掉线：`auth status` 明确 `authenticated=false` 且
+  `connection=disconnected`，且出口正常，才判真掉线。
+  默认只报一句等机主在手机点确认，不主动发二维码。
+- 机主主动要求重新扫码时才生成二维码：触发 `auth login`
+  （strategy 有 `saved-device` 设备信任确认与 `qr` 扫码两种）；
+  登录 attempt 进行中再触发会返回 `operation_in_progress`（409），
+  不要连环重试，先等当前 attempt 结束或取它已生成的二维码
+  （容器内 qr 目录的 PNG）。相册扫码会被微信拒绝
+  （「无法识别，可直接使用摄像头扫码」），必须摄像头扫。
+- 恢复验回：`auth status` 为 `authenticated=true` +
+  `connection=online` 后，再 poll 补回消息、drain 发送队列，
+  三项都验才算恢复。2026-12-12 实测：扫码后约 1 分钟恢复，
+  断线期间无积压、队列为空、无丢失。
+- 登录态判据不变：看 `/api/status/auth`，不看 `/api/status`
+  的 `loginState`（会误报 logged_out）。
+
+### 群发送与验回口径
+
+- 群回复必须引用原条（`--quote <localId>`）；主动公告才用
+  `--no-quote`，不带引用会被桥拒绝（`quote_required_group`）。
+- 发图、发消息一律回读消息列表验回：以回读到的 localId +
+  `isSelf=true` + 内容原文为准，不以发送接口返回 `accepted` 为准。
+- 发前核对群名与群 ID 对应关系，别发错群；群 ID 只用占位符
+  记录在文档里，真实 ID 不进仓。
+- 机主在群里要图要东西直接发，不等、不解释系统问题；
+  配一句短的自然回复即可（2026-12-12 实测补发自拍图）。
+
+### 单驱动与跨窗口转派
+
+- 同一台手机同一时刻只有一个驱动者；父子代理、多个聊天窗口
+  不许同时驱动同一台设备，撞车是已发生的真实事故。
+- 跨窗口转派的任务（改头像、发群消息等）完成后回执原窗口：
+  做了什么、验回证据（localId/截图/回读值），不在无关窗口汇报。
+- 批量任务逐项报进度，不等全部完成再报；某一项卡住立刻报卡点。

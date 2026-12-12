@@ -2,6 +2,27 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased] - 2026-12-12 实战沉淀
+
+### 新增
+
+- **审批卡洪水根因与铁律**：常驻守护周期调用 `tailscale status`
+  约每 37 秒触发一张手机确认卡（approval_denied 实录）；禁止
+  周期查 status，改 TCP 探活推断；连接器 down 抹身份绝不断开。
+  见 `manuals/troubleshooting.md`、`skills/weilin-guard/`。
+- **Windows 入口被挡分型**：22 超时=防火墙丢包，OpenSSH 只勾
+  专用、tailnet 网卡属公用 profile 为典型坑；Windows 控制
+  改为可选模块+停用开关设计（守护不探 PC）。
+- **安卓双路通道与中转恢复**：眼睛/ADB 独立探活；VM 路径断时
+  经同 tailnet 云端机 SSH -L 中转 ADB，实测恢复推图换头像。
+- **云端微信运维**：改名/头像走安卓本地+云端双验；掉线分型
+  （出口故障≠真掉线、排队不丢、扫码二维码生成口径）；
+  群发送引用规则与回读 localId 验回。见 `docs/wechat-bot.md`。
+- **守护演进**：环境替换兜底拉起、alerts 防重复报、出口借道
+  巡检重挂、停用标记短路。见 `manuals/keepalive.md`。
+- **单驱动与汇报**：同机单驱动、跨窗口转派回执原窗口、
+  批量逐项报进度。
+
 ## [1.1.0] - 2026-12-11
 
 速度第一档 + 眼睛并入 + 默认微信2。机主立硬标准：指令到落地

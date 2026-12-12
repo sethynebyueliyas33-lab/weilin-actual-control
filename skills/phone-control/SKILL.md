@@ -281,3 +281,16 @@ fact is verified live. PC twin: `~/workspace/tools/pc-control/profile.json`.
   never drive the same phone concurrently** (2026-12-11 collision:
   parent tapped share while child reinstalled eyes — intercept page
   ate the share tap). One driver at a time, hand over explicitly.
+
+## 2026-12-12 双路通道与中转恢复
+
+- 眼睛隧道与 ADB 无线调试互相独立，一条断另一条可能活，
+  分别探活再下结论。眼睛活可看屏点按；ADB 活可推图/shell。
+- VM→手机新连接断、同 tailnet 云端机能探到手机时，
+  `ssh -L` 经云端机中转 ADB 端口恢复推图与操控
+  （2026-12-12 实测换头像成功）。
+- 无线调试端口会变：connect 失败先分型
+  （端口变/尾麟没开/VM 路径断）再动手，不盲重试。
+- screencap 多显示警告走 stderr，截图落盘 pull 或 exec-out，
+  不让警告污染图片。推图后发媒体扫描广播再进相册选择器。
+- 单驱动铁律不变：跨窗口转派任务回执原窗口，批量逐项报。
