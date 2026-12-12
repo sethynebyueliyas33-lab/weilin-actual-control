@@ -223,6 +223,22 @@ the relay-route RTT (~0.5–0.75s floor; direct path would cut most of
 it). Gesture execution itself is 180–350ms on-device; the rest is
 route + per-call device cost. Batch of 6 steps: 9.4s total.
 
+**Canvas/game apps need press-taps (2026-12-12, xiangqi vs AI).**
+Games render on canvas: eyes `see` returns 0 elements, board read
+from screenshots only, grid coords calibrated from a full shot and
+verified against the game's own selection dots before moving.
+Plain `input tap` and eyes `click` are ignored by the game (no
+piece selection, dialog/menu buttons dead); drag-to-move also
+fails. Use a timed same-point press: `input swipe X Y X Y 150`
+(120–200ms). A move is two presses: select piece (screenshot-
+confirm selection), then press target square; verify the move
+counter incremented — unchanged counter = move did not land
+(selection failed / illegal target silently ignored / channel
+down; classify before retrying). Touch layer can freeze mid-game
+(screen alive, clock ticking, zero tap feedback): kill and
+relaunch, unfinished-game dialog resumes the position. Full
+record: `manuals/troubleshooting.md` game section.
+
 ## Device profile — environment familiarity
 
 `~/workspace/tools/phone-control/profile.json` (refresh from device:
