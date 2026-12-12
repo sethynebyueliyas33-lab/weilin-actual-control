@@ -32,6 +32,12 @@
   41%→22%/小时；screencap 落盘 pull 与小图坐标 ×3.03。
   见 `manuals/troubleshooting.md` 游戏一节、
   `phone-control/SKILL.md` 按压式点按规则。
+- **安卓通道自动中转维护**：通道老掉根因是 VM 直连手机
+  路径断、手机本身活着（云端机探活 open 可证）；守护
+  直连失败且探活 open 时自动挂 SSH -L 固定本地端口
+  中转、adb 验活判 OK 不误报；已有监听接管防重复、
+  进程只按 PID 精确管理（pkill 模式匹配误杀自己
+  实录）。见 `manuals/troubleshooting.md` 自动中转一节。
 
 ## [1.1.0] - 2026-12-11
 
