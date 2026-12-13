@@ -44,14 +44,23 @@ def install_dir_abs():
     return _install_dir_abs
 TASK = "MusePcAgent"
 
-SSH_BASE = [
-    "ssh",
-    "-o", f"ProxyCommand=python3 {PROXY_HELPER} %h %p",
-    "-o", "BatchMode=yes",
-    "-o", "ConnectTimeout=25",
-    "-i", SSH_KEY,
-    f"{PC_USER}@{PC_HOST}",
-]
+_RELAY = os.environ.get("PC_SSH_RELAY_PORT")
+if _RELAY:
+    # Relay fallback: local port forwarded via a same-tailnet relay host to PC:22
+    SSH_BASE = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=25",
+                "-o", "StrictHostKeyChecking=accept-new",
+                "-p", _RELAY, "-i", SSH_KEY, f"{PC_USER}@127.0.0.1"]
+    _SSH_TARGET = f"{PC_USER}@127.0.0.1"
+else:
+    SSH_BASE = [
+        "ssh",
+        "-o", f"ProxyCommand=python3 {PROXY_HELPER} %h %p",
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=25",
+        "-i", SSH_KEY,
+        f"{PC_USER}@{PC_HOST}",
+    ]
+    _SSH_TARGET = f"{PC_USER}@{PC_HOST}"
 
 
 def ssh_run(cmd, timeout=90):
@@ -77,14 +86,33 @@ def ensure_token():
 
 
 def write_remote_file(relpath, data_bytes):
-    """Write a file under the install dir via base64 (quoting-proof)."""
+    """Write a file under the install dir via chunked base64.
+
+    cmd.exe caps the command line (~8191 chars); a 12KB script as one
+    base64 blob exceeds it ("The command line is too long", 2026-12-13).
+    Append 4000-char chunks to a .b64 temp, then decode in one go.
+    """
     b64 = base64.b64encode(data_bytes).decode()
+    chunks = [b64[i:i+4000] for i in range(0, len(b64), 4000)] or [""]
     ssh_run(
         'powershell -NoProfile -Command "'
         f"$d=[Environment]::ExpandEnvironmentVariables('{INSTALL_DIR}');"
         "New-Item -ItemType Directory -Force $d | Out-Null;"
+        f"[IO.File]::WriteAllText((Join-Path $d '{relpath}.b64'),'')\""
+    )
+    for c in chunks:
+        ssh_run(
+            'powershell -NoProfile -Command "'
+            f"$d=[Environment]::ExpandEnvironmentVariables('{INSTALL_DIR}');"
+            f"[IO.File]::AppendAllText((Join-Path $d '{relpath}.b64'),'{c}')\""
+        )
+    ssh_run(
+        'powershell -NoProfile -Command "'
+        f"$d=[Environment]::ExpandEnvironmentVariables('{INSTALL_DIR}');"
+        f"$b=[IO.File]::ReadAllText((Join-Path $d '{relpath}.b64'));"
         f"[IO.File]::WriteAllBytes((Join-Path $d '{relpath}'),"
-        f"[Convert]::FromBase64String('{b64}'))\""
+        "[Convert]::FromBase64String($b));"
+        f"Remove-Item (Join-Path $d '{relpath}.b64')\""
     )
 
 
@@ -105,7 +133,7 @@ def ensure_tunnel():
             "-o", "ServerAliveInterval=30",
             "-o", "ServerAliveCountMax=3",
             "-L", f"{LOCAL_PORT}:127.0.0.1:{AGENT_PORT}",
-            f"{PC_USER}@{PC_HOST}",
+            _SSH_TARGET,
         ], check=True, timeout=60)
     for _ in range(50):
         if probe():

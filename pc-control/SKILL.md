@@ -19,10 +19,13 @@ is line-delimited JSON with a shared token (VM `.agent-token` 0600,
 PC `%LOCALAPPDATA%\MusePcAgent\token.txt` user-only ACL; never print
 it). Assemblies/UIA stay warm in the agent, so actions are in-process:
 expected sub-second per action, screenshot ~1s (PNG over tunnel).
-**Measured so far (mock agent on localhost, `tests/test_client.py`, all
-pass):** 70–230ms wall per pc.py invocation including Python startup,
-5-action batch 100ms total. Live-PC numbers pending install — do not
-quote mock numbers as live. `PC_TIMING=1` prints per-action wall +
+**Live measured 2026-12-13 (via relay host, VM direct path flapping):**
+windows 0.86–0.92s wall (agent-side 41–51ms), batch5 2.84s,
+shot 2560×1600 3.0s, legacy same-day 14.7s. Re-verified same day:
+ping 0.84s, windows 1.01s, batch5 2.60s, shot 1.98s, no console
+window on screen (window list + screenshot checked). Relay: forward a local
+port via a same-tailnet relay host to PC:22, set PC_SSH_RELAY_PORT=<port>.
+Installer writes chunked base64 (cmd.exe 8191-char cap). `PC_TIMING=1` prints per-action wall +
 agent-side ms to stderr.
 
 Install / uninstall / status (idempotent, silent, one shot over SSH):
@@ -125,14 +128,10 @@ echo '[{"cmd":"activate","title":"微信"},{"cmd":"click","x":920,"y":965},
    fallback — re-shoot after any window move/resize, coords go stale.
 7. **Enter sends** in both WeChat PC and Muse web chat. Paste, verify
    with a shot if unsure, then `key "{ENTER}"`.
-8. **Agent live verification pending (2026-12-11):** built and mock-tested
-   while his PC was unreachable over the tailnet (proxy CONNECT closed
-   from ~02:47 CST; VM re-enrolled 03:27, still couldn't reach laptop).
-   First time the PC is reachable: run `install-agent.py install`, then
-   read-only live test (`agent-status`, `windows`, `shot`,
-   `activate 微信`, `uia Weixin`) with `PC_TIMING=1`, record real
-   numbers here, and confirm no window flashes on his screen. Until
-   then every pc.py call silently falls back to legacy (stderr note).
+8. **Agent live-verified 2026-12-13:** installed on the real PC,
+   healthy in the desktop session, no console window on screen;
+   real timings in the fast-path section above. If the agent is
+   unreachable pc.py falls back to legacy (stderr note).
 
 ## Standing rules
 
@@ -188,15 +187,17 @@ python3 $PC ps "[IO.File]::WriteAllText((Join-Path \$env:USERPROFILE 'Desktop\�
 python3 $PC open "notepad.exe"   # then activate + type, or open the file via ps Start-Process
 ```
 
-## 2026-12-12 状态：可选模块，当前停用
+## Device profile + standing rules
 
-- 本项目当前只控制安卓机；Windows 控制已停用：
-  bootstrap 停用标记、守护不探 PC、队列清空，
-  机主说恢复才解除。工具保留，不删除。
-- 入口被挡分型（重新启用时用）：机器在线+tailnet 通+
-  22 超时（非拒绝）= 防火墙丢包。典型坑：OpenSSH Server
-  只勾专用，tailnet 网卡属公用 profile。排查顺序：
-  服务正在运行→允许应用专用+公用→高级防火墙入站规则
-  配置文件勾公用。详见 manuals/troubleshooting.md。
-- 常驻 Agent 真机延迟仍未实测（只有 mock 数据），
-  重新启用后先真机验无窗口启动与速度再写结论。
+Keep a local `profile.json` (never commit it): display size/scaling,
+app paths, verified click coords, windowless-launch rule. Update it
+with every verified layout fact.
+
+Standing rules: one-shot completion (batch whole tasks into one
+connection), request-to-landing under one minute, no random popups,
+silent, single driver per machine. On PC return: verify windowless
+launch, install resident agent, measure real speed, check direct
+vs relay. Entry-blocked triage: machine online + tailnet up + port
+22 timeout (not refused) = firewall drop; typical trap is OpenSSH
+Server allowed on Private profile only while the tailnet adapter is
+Public. See `manuals/troubleshooting.md`.

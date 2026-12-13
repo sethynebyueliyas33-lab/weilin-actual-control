@@ -46,14 +46,23 @@ PROXY_HELPER = "/home/hatch/workspace/tools/tailscale-connect-proxy.py"
 SSH_KEY = os.path.expanduser("~/.ssh/id_ed25519")
 TEMP_WIN = r"C:\Users\<windows-user>\AppData\Local\Temp"
 
-SSH_BASE = [
-    "ssh",
-    "-o", f"ProxyCommand=python3 {PROXY_HELPER} %h %p",
-    "-o", "BatchMode=yes",
-    "-o", "ConnectTimeout=25",
-    "-i", SSH_KEY,
-    f"{PC_USER}@{PC_HOST}",
-]
+_RELAY = os.environ.get("PC_SSH_RELAY_PORT")
+if _RELAY:
+    # Relay fallback: local port forwarded via a same-tailnet relay host to PC:22
+    SSH_BASE = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=25",
+                "-o", "StrictHostKeyChecking=accept-new",
+                "-p", _RELAY, "-i", SSH_KEY, f"{PC_USER}@127.0.0.1"]
+    _SSH_TARGET = f"{PC_USER}@127.0.0.1"
+else:
+    SSH_BASE = [
+        "ssh",
+        "-o", f"ProxyCommand=python3 {PROXY_HELPER} %h %p",
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=25",
+        "-i", SSH_KEY,
+        f"{PC_USER}@{PC_HOST}",
+    ]
+    _SSH_TARGET = f"{PC_USER}@{PC_HOST}"
 
 
 def ssh_run(cmd, timeout=90):
@@ -283,7 +292,7 @@ def _ensure_tunnel():
             "-o", "ServerAliveInterval=30",
             "-o", "ServerAliveCountMax=3",
             "-L", f"{LOCAL_PORT}:127.0.0.1:{AGENT_PORT}",
-            f"{PC_USER}@{PC_HOST}",
+            _SSH_TARGET,
         ], check=True, timeout=60,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(50):
