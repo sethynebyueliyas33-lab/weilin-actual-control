@@ -88,7 +88,11 @@ public class EyesService extends AccessibilityService {
         } catch (Exception ignored) { }
     }
     private ServerSocket server;
-    private final Semaphore clientSlots = new Semaphore(4);
+    // 2026-12-13: 4 slots + no socket timeout = dead relay conns
+    // (half-open after tunnel drops) wedged the server forever:
+    // Recv-Q 51, gesture/ping dead while snapshot cache lived.
+    // 8 slots + SoTimeout below reap idle/dead clients.
+    private final Semaphore clientSlots = new Semaphore(8);
 
     @Override protected void onServiceConnected() {
         super.onServiceConnected();
@@ -362,6 +366,11 @@ public class EyesService extends AccessibilityService {
 
     private void handle(Socket client) throws Exception {
         client.setTcpNoDelay(true);
+        client.setKeepAlive(true);
+        // Reap idle/dead clients so slots recycle (watch conns only
+        // write after the cmd line, so a read timeout is safe there;
+        // cmd conns idle >60s get dropped and eyesd reconnects).
+        client.setSoTimeout(60000);
         BufferedReader in = new BufferedReader(new InputStreamReader(
             client.getInputStream(), StandardCharsets.UTF_8));
         BufferedWriter out = new BufferedWriter(new OutputStreamWriter(

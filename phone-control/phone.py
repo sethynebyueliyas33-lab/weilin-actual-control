@@ -47,6 +47,19 @@ STATE_PATH = os.path.join(HERE, "state.json")
 DEFAULT_PHONE_IP = "<phone-tailnet-ip>"          # v2301a on his tailnet
 LOCAL_CONNECT_PORT = 15555
 LOCAL_PAIR_PORT = 15556
+LOCAL_RELAY_PORT = 15557  # Sydney SSH relay (heal.py), direct-down fallback
+EYES_RELAY_PORT = 15559   # Sydney SSH relay -> phone eyes 27183
+# heal.py may respawn the relay on fallback ports (15560/15561) when
+# 15557 is held by a stale mux forward after a phone port change;
+# it records them in state.json and we honor them (2026-12-13).
+try:
+    with open(STATE_PATH) as _f:
+        _st0 = json.load(_f)
+    LOCAL_RELAY_PORT = int(_st0.get("relay_local_port") or LOCAL_RELAY_PORT)
+    EYES_RELAY_PORT = int(_st0.get("eyes_relay_port") or EYES_RELAY_PORT)
+except Exception:
+    pass
+_SERIAL = [None]
 
 APP_PACKAGES = {
     "微信": "com.tencent.mm", "wechat": "com.tencent.mm",
@@ -238,33 +251,70 @@ def adb(*args, timeout=60, binary=False, check=True):
 
 
 def serial():
-    return f"127.0.0.1:{LOCAL_CONNECT_PORT}"
+    return _SERIAL[0] or f"127.0.0.1:{LOCAL_CONNECT_PORT}"
 
 
-def ensure_connected(st):
-    """Make sure forwarder + adb connection are up. Returns serial."""
+def ensure_connected(st, force=False):
+    """Make sure forwarder + adb connection are up. Returns serial.
+    Fast path: a serial verified earlier in this process is reused
+    (2026-12-13: re-probing relay every shell cost ~1s/call);
+    shell() force-rechecks once if a command fails on it."""
+    if _SERIAL[0] and not force:
+        return _SERIAL[0]
     if not st.get("connect_port"):
         raise RuntimeError(
             "not connected yet: run `phone.py pair <port> <code>` once, "
             "then `phone.py connect <connect-port>` (ports from the "
             "phone's Wireless debugging screen)")
+    # Relay first if already up (direct VM path flaps; relay measured
+    # stable 2026-12-13). adb devices is local/fast: a relay serial
+    # already in "device" state is trusted after ONE echo (15s bound;
+    # 2026-12-13 a 10s echo timeout under relay jitter fell through
+    # to the dead direct forwarder and failed the whole command).
+    # Echo timeout with device listed still returns the relay —
+    # shell() force-rechecks if the real command then fails.
+    relay = f"127.0.0.1:{LOCAL_RELAY_PORT}"
+    try:
+        devs = adb("devices", check=False, timeout=10)
+    except Exception:
+        devs = ""
+    if f"{relay}\tdevice" in devs:
+        _SERIAL[0] = relay
+        return relay
+    try:
+        adb("connect", relay, timeout=8, check=False)
+        if "relay-ok" in adb("-s", relay, "shell", "echo relay-ok",
+                             timeout=15, check=False):
+            _SERIAL[0] = relay
+            return relay
+    except Exception:
+        pass
     ensure_forwarder(LOCAL_CONNECT_PORT, st["phone_ip"], st["connect_port"])
     out = adb("devices", check=False)
-    if f"{serial()}\tdevice" in out:
-        return serial()
-    adb("disconnect", serial(), check=False)
-    out = adb("connect", serial(), timeout=40, check=False)
+    if f"127.0.0.1:{LOCAL_CONNECT_PORT}\tdevice" in out:
+        _SERIAL[0] = f"127.0.0.1:{LOCAL_CONNECT_PORT}"
+        return _SERIAL[0]
+    adb("disconnect", f"127.0.0.1:{LOCAL_CONNECT_PORT}", check=False)
+    out = adb("connect", f"127.0.0.1:{LOCAL_CONNECT_PORT}",
+              timeout=15, check=False)
     if "connected" not in out:
         raise RuntimeError(
             f"adb connect failed: {out.strip()} — phone awake? Tailscale "
             "on? Wireless debugging still on (port changes on reboot: "
             "re-run `phone.py connect <new-port>`)?")
-    return serial()
+    _SERIAL[0] = f"127.0.0.1:{LOCAL_CONNECT_PORT}"
+    return _SERIAL[0]
 
 
 def shell(st, cmd, timeout=60):
     s = ensure_connected(st)
-    return adb("-s", s, "shell", cmd, timeout=timeout)
+    try:
+        return adb("-s", s, "shell", cmd, timeout=timeout)
+    except Exception:
+        # stale cached serial (relay dropped): re-verify once, retry
+        _SERIAL[0] = None
+        s = ensure_connected(st, force=True)
+        return adb("-s", s, "shell", cmd, timeout=timeout)
 
 
 # --------------------------------------------------------------- commands
@@ -326,7 +376,7 @@ def _eyes_shot(st, out, scale=0.33, quality=65):
     source, ship tens of KB, not MBs). Returns (bytes, w, h)."""
     import base64
     resp = _eyes_rpc(st, {"cmd": "shot", "scale": scale,
-                          "quality": quality})
+                          "quality": quality}, timeout=12)
     if not resp.get("ok"):
         raise RuntimeError(f"eyes shot failed: {resp.get('error')}")
     data = base64.b64decode(resp["jpg64"])
@@ -355,16 +405,16 @@ def cmd_shot(st, out=None, jpg=False, full=False, scale=0.33):
     png = None
     try:
         raw = adb("-s", s, "exec-out", "screencap", "-p",
-                  timeout=30, binary=True)
+                  timeout=20, binary=True)
         idx = raw.find(b"\x89PNG")
         if idx >= 0:
             png = raw[idx:]
     except Exception:
         png = None
     if not png:
-        shell(st, "screencap -p /sdcard/muse-eye.png", timeout=30)
+        shell(st, "screencap -p /sdcard/muse-eye.png", timeout=20)
         tmp = "/tmp/phone-eye-pull.png"
-        adb("-s", s, "pull", "/sdcard/muse-eye.png", tmp, timeout=60)
+        adb("-s", s, "pull", "/sdcard/muse-eye.png", tmp, timeout=25)
         with open(tmp, "rb") as f:
             png = f.read()
         os.unlink(tmp)
@@ -408,8 +458,17 @@ def cmd_record(st, seconds=10, out=None):
 
 
 def cmd_click(st, x, y):
-    shell(st, f"input tap {int(x)} {int(y)}")
-    print(f"clicked {x} {y}")
+    # 2026-12-12 天天象棋实测: adb input tap/swipe/motionevent 在游戏
+    # 画布层中途失效 (菜单层有效、棋盘层点不动、步数不变), 眼睛
+    # dispatchGesture tap 稳定选中+落子 (连验3步 10->16步).
+    # 默认眼睛优先, 失败才回退 adb input tap.
+    try:
+        return _eyes_gesture(st, {"kind": "tap", "x": int(x),
+                                  "y": int(y), "ms": 100},
+                             f"click {x},{y} (eyes)")
+    except Exception:
+        shell(st, f"input tap {int(x)} {int(y)}")
+        print(f"clicked {x} {y} (adb fallback)")
 
 
 # ------------------------------------------------- touch-point gestures
@@ -517,11 +576,18 @@ def _run_gesture(st, points, total_ms, label):
 
 
 def cmd_tap(st, x, y):
-    """Human tap: tiny press duration + 1-2px landing jitter."""
-    import random
-    jx = int(x) + random.randint(-2, 2)
-    jy = int(y) + random.randint(-2, 2)
-    _run_gesture(st, [(jx, jy), (jx, jy)], 90, f"tap {x},{y}")
+    """Human tap. Eyes dispatchGesture first (2026-12-12 game-canvas
+    verified stable where adb motionevent died mid-game); adb
+    motionevent jitter tap as fallback."""
+    try:
+        return _eyes_gesture(st, {"kind": "tap", "x": int(x),
+                                  "y": int(y), "ms": 100},
+                             f"tap {x},{y} (eyes)")
+    except Exception:
+        import random
+        jx = int(x) + random.randint(-2, 2)
+        jy = int(y) + random.randint(-2, 2)
+        _run_gesture(st, [(jx, jy), (jx, jy)], 90, f"tap {x},{y} (adb)")
 
 
 def cmd_flick(st, direction="up", distance=900, ms=280):
@@ -538,20 +604,36 @@ def cmd_flick(st, direction="up", distance=900, ms=280):
     if direction not in ends:
         raise RuntimeError("flick direction: up|down|left|right")
     x1, y1, x2, y2 = ends[direction]
-    _run_gesture(st, _path(x1, y1, x2, y2, ease="out"), int(ms),
-                 f"flick {direction} {d}px")
+    try:
+        return _eyes_gesture(st, {"kind": "swipe", "x1": x1, "y1": y1,
+                                  "x2": x2, "y2": y2, "ms": int(ms)},
+                             f"flick {direction} {d}px (eyes)")
+    except Exception:
+        _run_gesture(st, _path(x1, y1, x2, y2, ease="out"), int(ms),
+                     f"flick {direction} {d}px (adb)")
 
 
 def cmd_fling(st, x1, y1, x2, y2, ms=180):
     """Fast accelerating throw; content keeps momentum after release."""
-    _run_gesture(st, _path(int(x1), int(y1), int(x2), int(y2),
-                           ease="in", points=12), int(ms),
-                 f"fling {x1},{y1}->{x2},{y2}")
+    try:
+        return _eyes_gesture(st, {"kind": "fling", "x1": int(x1),
+                                  "y1": int(y1), "x2": int(x2),
+                                  "y2": int(y2), "ms": int(ms)},
+                             f"fling {x1},{y1}->{x2},{y2} (eyes)")
+    except Exception:
+        _run_gesture(st, _path(int(x1), int(y1), int(x2), int(y2),
+                               ease="in", points=12), int(ms),
+                     f"fling {x1},{y1}->{x2},{y2} (adb)")
 
 
 def cmd_longpress(st, x, y, ms=600):
-    pts = _path(int(x), int(y), int(x), int(y), jitter=1, points=6)
-    _run_gesture(st, pts, int(ms), f"longpress {x},{y} {ms}ms")
+    try:
+        return _eyes_gesture(st, {"kind": "longpress", "x": int(x),
+                                  "y": int(y), "ms": int(ms)},
+                             f"longpress {x},{y} {ms}ms (eyes)")
+    except Exception:
+        pts = _path(int(x), int(y), int(x), int(y), jitter=1, points=6)
+        _run_gesture(st, pts, int(ms), f"longpress {x},{y} {ms}ms (adb)")
 
 
 def cmd_drag(st, x1, y1, x2, y2, ms=900):
@@ -635,10 +717,18 @@ def cmd_warm(st):
 
 
 def cmd_swipe(st, x1, y1, x2, y2, ms=300):
-    """Human swipe: eased curve + jitter (was linear input swipe)."""
-    _run_gesture(st, _path(int(x1), int(y1), int(x2), int(y2),
-                           ease="out"), int(ms),
-                 f"swipe {x1},{y1}->{x2},{y2}")
+    """Human swipe: eyes dispatchGesture eased arc first (APK
+    easedPath), adb motionevent path only as fallback. Never adb
+    input injection on game/canvas boards (2026-12-12 verified)."""
+    try:
+        return _eyes_gesture(st, {"kind": "swipe", "x1": int(x1),
+                                  "y1": int(y1), "x2": int(x2),
+                                  "y2": int(y2), "ms": int(ms)},
+                             f"swipe {x1},{y1}->{x2},{y2} (eyes)")
+    except Exception:
+        _run_gesture(st, _path(int(x1), int(y1), int(x2), int(y2),
+                               ease="out"), int(ms),
+                     f"swipe {x1},{y1}->{x2},{y2} (adb)")
 
 
 def cmd_key(st, name):
@@ -840,6 +930,37 @@ def _top_activity(st):
     return (m.group(1), m.group(2)) if m else None
 
 
+
+def _eyes_snapshot(st):
+    """Structure via resident eyes (eyesd cache, ~0.1s warm) in the
+    same shape as the uiautomator _snapshot. Raises if eyes down.
+    2026-12-13: see/screen/find/wait-text were still paying the
+    5-6s uiautomator dump while eyes snapshot sat at 0.11-0.14s."""
+    snap = _eyes_rpc(st, {"cmd": "snapshot", "live": 1}, timeout=10)
+    if not snap.get("ok", True) and not snap.get("nodes"):
+        raise RuntimeError(f"eyes snapshot: {snap.get('error')}")
+    nodes = []
+    for n in snap.get("nodes", []):
+        b = n.get("b", [0, 0, 0, 0])
+        nodes.append({"label": (n.get("label") or n.get("t")
+                                or n.get("d", ""))[:120],
+                      "class": n.get("c", ""),
+                      "clickable": bool(n.get("k")),
+                      "editable": bool(n.get("e")),
+                      "bounds": b,
+                      "center": [(b[0] + b[2]) // 2, (b[1] + b[3]) // 2]})
+    return {"ts": time.time(), "package": snap.get("package"),
+            "activity": snap.get("activity"), "nodes": nodes,
+            "dump_seconds": 0, "source": "eyes"}
+
+
+def _fast_snapshot(st):
+    """Eyes first, uiautomator dump only as fallback."""
+    try:
+        return _eyes_snapshot(st)
+    except Exception:
+        return _snapshot(st)
+
 def _snapshot(st):
     t0 = time.time()
     nodes = _compact(_uia_nodes(st))
@@ -894,7 +1015,7 @@ def cmd_see(st, filt=None, cached=False):
             raise RuntimeError("no cached state yet — run `watch` "
                                "or `see` once")
     else:
-        snap = _snapshot(st)
+        snap = _fast_snapshot(st)
         _save_snapshot(snap)
     _print_snapshot(snap, filt)
 
@@ -908,13 +1029,13 @@ def cmd_state(st):
 
 
 def cmd_screen(st):
-    snap = _snapshot(st)
+    snap = _fast_snapshot(st)
     _save_snapshot(snap)
     _print_snapshot(snap, limit=25)
 
 
 def cmd_find(st, text):
-    snap = _snapshot(st)
+    snap = _fast_snapshot(st)
     _save_snapshot(snap)
     hits = [n for n in snap["nodes"] if text in n["label"]]
     if not hits:
@@ -930,7 +1051,7 @@ def cmd_find(st, text):
 def cmd_wait_text(st, text, seconds=30):
     deadline = time.time() + float(seconds)
     while True:
-        snap = _snapshot(st)
+        snap = _fast_snapshot(st)
         _save_snapshot(snap)
         hits = [n for n in snap["nodes"] if text in n["label"]]
         if hits:
@@ -977,7 +1098,15 @@ def _eyes_connect(st):
     if os.path.exists(EYES_TOKEN_PATH):
         with open(EYES_TOKEN_PATH) as f:
             token = f.read().strip()
-    s = _connect_via_tunnel(st["phone_ip"], EYES_PORT, timeout=15)
+    s = None
+    for cand in (EYES_PORT, EYES_RELAY_PORT):
+        try:
+            s = socket.create_connection(("127.0.0.1", cand), timeout=4)
+            break
+        except Exception:
+            s = None
+    if s is None:
+        s = _connect_via_tunnel(st["phone_ip"], EYES_PORT, timeout=15)
     f = s.makefile("rwb", buffering=0)
     f.write((json.dumps({"token": token}) + "\n").encode())
     return s, f
@@ -1068,6 +1197,13 @@ def _eyes_rpc(st, req, timeout=20):
         s.close()
 
 def _start_eyesd():
+    # singleton: 9 duplicate eyesd found 2026-12-13 (each failure
+    # spawned one, old ones never exited and fought over the socket)
+    try:
+        t = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        t.settimeout(2); t.connect(EYESD_SOCK); t.close(); return
+    except Exception:
+        pass
     try:
         subprocess.Popen([sys.executable, os.path.abspath(__file__),
                           "eyesd"], stdout=subprocess.DEVNULL,
@@ -1109,8 +1245,12 @@ def cmd_eyesd(st):
             try:
                 f = c.makefile("rwb", buffering=0)
                 req = json.loads(f.readline())
-                if req.get("cmd") == "snapshot" and cache["snap"] \
-                        and time.time() - cache["ts"] < 30:
+                # 2026-12-13: 30s cache served stale structure after
+                # app switches (see reported Douyin elements on the
+                # launcher). Live requests bypass; cache max 5s.
+                if req.get("cmd") == "snapshot" and not req.get("live") \
+                        and cache["snap"] \
+                        and time.time() - cache["ts"] < 5:
                     resp = dict(cache["snap"])
                     resp["cached_age_s"] = round(time.time() - cache["ts"], 2)
                     f.write((json.dumps(resp) + "\n").encode())
@@ -1120,8 +1260,15 @@ def cmd_eyesd(st):
                         try:
                             if cmd_conn[0] is None:
                                 cmd_conn[0] = _eyes_connect(st)
+                                # 2026-12-13: no timeout here meant one
+                                # dead conn hung readline + cmd_lock
+                                # forever, queueing every RPC (shot
+                                # >60s). Bound it; reconnect on expiry.
+                                cmd_conn[0][0].settimeout(12)
                             s2, f2 = cmd_conn[0]
-                            f2.write((json.dumps(req) + "\n").encode())
+                            fwd = {k: v for k, v in req.items()
+                                   if k != "live"}
+                            f2.write((json.dumps(fwd) + "\n").encode())
                             resp = f2.readline()
                             if not resp:
                                 raise RuntimeError("eyes closed")
@@ -1163,7 +1310,7 @@ def cmd_uia(st, filt=None):
 
 
 def cmd_tap_text(st, text):
-    snap = _snapshot(st)
+    snap = _fast_snapshot(st)
     _save_snapshot(snap)
     hits = [n for n in snap["nodes"] if text in n["label"]]
     if not hits:
@@ -1171,32 +1318,44 @@ def cmd_tap_text(st, text):
     hits.sort(key=lambda n: (not n["clickable"], len(n["label"])))
     n = hits[0]
     cx, cy = n["center"]
-    shell(st, f"input tap {cx} {cy}")
-    print(f"tapped [{n['label']}] at {cx},{cy}")
+    try:
+        _eyes_gesture(st, {"kind": "tap", "x": cx, "y": cy, "ms": 100},
+                      f"tapped [{n['label']}] at {cx},{cy} (eyes)")
+    except Exception:
+        shell(st, f"input tap {cx} {cy}")
+        print(f"tapped [{n['label']}] at {cx},{cy} (adb fallback)")
 
 
 def cmd_ping(st, n=5):
-    """Route latency proof: tunnel CONNECT time + adb shell RTT.
-    Direct tailnet path = tens of ms; relayed = hundreds. The VM
-    client cannot see DERP/direct directly, RTT is the evidence."""
-    times = []
-    for _ in range(int(n)):
+    """Route latency proof. 2026-12-13: direct VM tunnel CONNECT
+    times out when VM egress is down and the Sydney relay carries
+    traffic, so measure what actually carries actions: adb shell
+    RTT on the live serial + eyes ping. Direct tunnel probed 3s."""
+    try:
         t0 = time.time()
         s = _connect_via_tunnel(st["phone_ip"], st["connect_port"],
-                                timeout=15)
-        times.append(round((time.time() - t0) * 1000))
+                                timeout=3)
         s.close()
-    print(f"tunnel CONNECT ms: {times}")
+        print(f"direct tunnel CONNECT: {(time.time()-t0)*1000:.0f}ms")
+    except Exception as e:
+        print(f"direct tunnel CONNECT: down ({type(e).__name__}); "
+              "relay path carries traffic")
     rtts = []
     for _ in range(int(n)):
         t0 = time.time()
-        shell(st, "echo ok", timeout=30)
+        shell(st, "echo ok", timeout=15)
         rtts.append(round((time.time() - t0) * 1000))
-    print(f"adb shell echo RTT ms: {rtts}")
+    print(f"adb shell echo RTT ms ({serial()}): {rtts}")
     med = sorted(rtts)[len(rtts) // 2]
     print(f"median shell RTT {med}ms — "
           + ("direct/fast path" if med < 400 else
              "slow path (likely relayed); keep actions batched"))
+    try:
+        t0 = time.time()
+        _eyes_rpc(st, {"cmd": "ping"}, timeout=10)
+        print(f"eyes ping: {(time.time()-t0)*1000:.0f}ms")
+    except Exception as e:
+        print(f"eyes ping: down ({e})")
 
 
 def cmd_batch(st, script):
@@ -1333,8 +1492,13 @@ def cmd_edge(st, side="left", ms=260):
     if side not in ends:
         raise RuntimeError("edge side: left|right|bottom|top")
     x1, y1, x2, y2 = ends[side]
-    _run_gesture(st, _path(x1, y1, x2, y2, ease="out"), int(ms),
-                 f"edge {side}")
+    try:
+        return _eyes_gesture(st, {"kind": "swipe", "x1": x1, "y1": y1,
+                                  "x2": x2, "y2": y2, "ms": int(ms)},
+                             f"edge {side} (eyes)")
+    except Exception:
+        _run_gesture(st, _path(x1, y1, x2, y2, ease="out"), int(ms),
+                     f"edge {side} (adb)")
 
 def cmd_rotate(st, x, y, deg=45, ms=600):
     """Two-finger rotate via eyes dispatchGesture."""
@@ -1365,7 +1529,7 @@ def cmd_health(st):
         t0 = time.time()
         r = _eyes_rpc(st, {"cmd": "ping"}, timeout=10)
         print(f"eyes: {r} {(time.time()-t0)*1000:.0f}ms")
-        snap = _eyes_rpc(st, {"cmd": "snapshot"}, timeout=10)
+        snap = _eyes_rpc(st, {"cmd": "snapshot", "live": 1}, timeout=10)
         print(f"structure: {snap.get('package')} "
               f"{snap.get('count')} elements "
               f"cached_age={snap.get('cached_age_s', 'live')}")

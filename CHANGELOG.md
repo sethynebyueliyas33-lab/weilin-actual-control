@@ -2,9 +2,40 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased] - 2026-12-13 安卓调试线
+
+### 修复
+
+- **速度**：see/screen/find/wait-text/tap-text 改眼睛快照优先
+  （5.2–6.0s → live 0.85–1.07s/缓存 0.11s）；快照缓存 30s
+  报旧结构改 live 绕缓存+5s 上限；eyesd 命令连接加 12s 超时
+  防死连接挂锁（shot >60s → 2.3–3.8s）；shell 缓存 serial、
+  ensure 先查 adb devices；ping 改测中转 RTT（中位 505ms）。
+- **触点**：swipe/flick/fling/longpress/edge 全改眼睛
+  dispatchGesture 优先（原 adb motionevent），桌面实测换页/
+  编辑态真生效；棋盘禁 adb 注入规矩不变。
+- **眼睛槽位耗尽**：APK 连接槽位 4 被半开死连接占满
+  （Recv-Q 51、gesture/ping 全挂）；现场 force-stop+无障碍
+  静默重启恢复。APK v1.2 源码槽位 8+SoTimeout 60s 已构建，
+  安装待机主点身份验证；heal 新增 eyes_recover 自动恢复、
+  check 不再掩盖眼睛楔死、快照验活要求元素 >0。
+- **端口变化自动发现**：中转口被 mux 占住且手机端口过期时
+  不再放弃——借道悉尼扫临时端口段、候选 adb 验活、
+  备用本地口 15560/15561。实测全段扫 44.6s 唯一命中。
+- **自启/静默核验**：尾麟常开 VPN+白名单+standby 豁免+
+  状态通知静默；眼睛无障碍绑定+通知 ignore；无线调试
+  常开+7 天超时。整机重启未实测（标注）。
+  全文见 `docs/android-debug-2026-12-13.md`。
+
 ## [Unreleased] - 2026-12-12/13 实战沉淀
 
 ### 新增
+
+- **Windows 常驻代理真机落地**：OpenSSH 可选功能安装、
+  防火墙 profile、VM 直连断走云端机中转、命令行太长
+  分块写入，错误/修复成对；实测单指令 0.86–0.92s
+  （旧通道同日 14.7s）、5 动作批 2.84s、截图 3.0s。
+  见 `manuals/troubleshooting.md`。
 
 - **触点失控根因与修复**：adb shell input 注入在象棋
   棋盘层中途失效（菜单有效棋盘无效），眼睛 APK
