@@ -29,6 +29,14 @@ SCAN_LO, SCAN_HI = 32768, 60999  # Android 临时端口段，无线调试端口�
 # 但手机本身活着——悉尼机探手机端口 open 可证。直连失败且悉尼探活
 # open 时，自动挂 SSH 本地转发中转，adb 连固定本地端口 15557。
 RELAY_LOCAL_PORT = 15557
+EYES_RELAY_PORT = 15559
+# 备用中转本地口顺序试口分配（2026-12-13 第二轮实测）：写死一对
+# 15560/15561 不够——陈旧 ssh mux 转发连备用口一起占（15557/15559/
+# 15560/15561 全占，人工挪到 15660/15661 才接上）。改从 15560 起
+# 成对递增试口（adb 口/eyes 口），跳过有监听的，首对可用即用并
+# 写 state.json，phone.py 读 state 里的口。不碰占用者本体。
+FALLBACK_RELAY_BASE = 15560
+FALLBACK_RELAY_PAIRS = 64  # 最多试 64 对（15560–15687）
 SYDNEY_SSH = "ubuntu@<relay-host-ip>"
 RELAY_LOG = BASE / "relay.log"
 _lock = threading.Lock()
@@ -194,6 +202,37 @@ def _is_our_relay(pid):
 
 
 
+def _local_port_listening(port):
+    """本地口有没有监听（连得上=被占）。连接被拒=空闲。"""
+    s = socket.socket()
+    s.settimeout(0.5)
+    try:
+        s.connect(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def alloc_fallback_relay_pair(start=FALLBACK_RELAY_BASE,
+                              pairs=FALLBACK_RELAY_PAIRS, probe=None):
+    """顺序试口分配一对备用中转本地口 (adb口, eyes口)。
+
+    从 start 起成对递增（15560/15561、15562/15563、…），任一口
+    有监听就整对跳过；首对双空闲即返回。试满 pairs 对仍无可用
+    返回 None。probe 可注入便于离线测试（默认真探本地监听）。
+    注意这是选口不是占口：挂中转时仍可能撞上竞态占用，调用方
+    挂失败应再分配下一对重试（ensure_relay 已如此）。"""
+    probe = probe or _local_port_listening
+    for i in range(pairs):
+        adb_port = start + 2 * i
+        eyes_port = adb_port + 1
+        if not probe(adb_port) and not probe(eyes_port):
+            return adb_port, eyes_port
+    return None
+
+
 def discover_port_sydney(host, known):
     """无线调试端口变化自动发现（2026-12-13）：VM直连断时旧scan走
     隧道代理根本跑不了。改借道悉尼在尾麟网内扫手机临时端口段，
@@ -227,7 +266,9 @@ def discover_port_sydney(host, known):
 
 
 def _spawn_relay(local_port, eyes_local_port, host, phone_port):
-    """挂一条我们自己的悉尼中转（adb+eyes双转发），adb验活。"""
+    """挂一条我们自己的悉尼中转（adb+eyes双转发），adb验活。
+    返回 (ok, detail, pid)；失败必杀掉自己刚挂的 ssh——留着它
+    会占住这对本地口，下一候选/下一对试口全被自己堵死。"""
     adb = BASE / "platform-tools" / "adb"
     subprocess.run([str(adb), "disconnect", f"127.0.0.1:{local_port}"],
                    capture_output=True, timeout=15)
@@ -244,7 +285,7 @@ def _spawn_relay(local_port, eyes_local_port, host, phone_port):
     for _ in range(15):
         time.sleep(1)
         if proc.poll() is not None:
-            return False, f"relay ssh exited rc={proc.returncode}"
+            return False, f"relay ssh exited rc={proc.returncode}", None
         try:
             subprocess.run([str(adb), "connect", f"127.0.0.1:{local_port}"],
                            capture_output=True, text=True, timeout=15)
@@ -252,10 +293,20 @@ def _spawn_relay(local_port, eyes_local_port, host, phone_port):
                                 "shell", "echo", "relay-ok"],
                                capture_output=True, text=True, timeout=15)
             if "relay-ok" in p.stdout:
-                return True, f"relay up pid={proc.pid} local={local_port} phone_port={phone_port}"
+                return True, (f"relay up pid={proc.pid} "
+                              f"local={local_port}/{eyes_local_port} "
+                              f"phone_port={phone_port}"), proc.pid
         except Exception:
             pass
-    return False, "relay listening but adb shell fail"
+    try:
+        proc.terminate()
+        proc.wait(timeout=5)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    return False, "relay listening but adb shell fail", None
 
 
 def _set_phone_state(**kw):
@@ -280,6 +331,10 @@ def ensure_relay():
         except Exception:
             pass
         if _adb_relay_ok():
+            # 接管主口中转时把 state 里的备用口记录切回主口对，
+            # 否则 phone.py 还指着已死的备用口（2026-12-13 挪口后患）
+            _set_phone_state(relay_local_port=RELAY_LOCAL_PORT,
+                             eyes_relay_port=EYES_RELAY_PORT)
             save_state(relay={"pid": pid, "port": RELAY_LOCAL_PORT,
                               "adopted": True, "ts": int(time.time())})
             return True, f"relay adopted pid={pid} adb ok"
@@ -288,21 +343,43 @@ def ensure_relay():
             # phone wireless-debug port rotates its target goes stale
             # and "not ours, untouched" dead-ended heal forever.
             # Discover the new phone port via Sydney and spawn our
-            # own relay on fallback local ports (15560/15561),
-            # recorded in state.json for phone.py. Mux untouched.
+            # own relay on fallback local ports, recorded in
+            # state.json for phone.py. Mux untouched. Fallback ports
+            # are allocated by sequential pair probing from 15560
+            # (alloc_fallback_relay_pair) — a hardcoded pair died
+            # when stale mux forwards occupied it too (second round:
+            # 15557/15559/15560/15561 all held, manual move to
+            # 15660/15661). Spawn failure (port race) retries the
+            # next free pair for the same candidate.
             pst0 = load_json(PHONE_STATE, {})
             host0 = pst0.get("phone_ip", "<phone-tailnet-ip>")
             known0 = pst0.get("connect_port")
             for cand in discover_port_sydney(host0, known0):
-                ok2, detail2 = _spawn_relay(15560, 15561, host0, cand)
-                if ok2:
-                    _set_phone_state(connect_port=cand,
-                                     relay_local_port=15560,
-                                     eyes_relay_port=15561)
-                    save_state(relay={"pid": pid, "port": 15560,
-                                      "adopted": False,
-                                      "ts": int(time.time())})
-                    return True, f"port rediscovered {known0}->{cand}; {detail2}"
+                tried_from = FALLBACK_RELAY_BASE
+                for _attempt in range(8):
+                    pair = alloc_fallback_relay_pair(start=tried_from)
+                    if pair is None:
+                        return False, (
+                            f"relay port {RELAY_LOCAL_PORT} held by "
+                            f"pid={pid} (not ours) and no free fallback "
+                            f"local port pair from {FALLBACK_RELAY_BASE}")
+                    local_port, eyes_local_port = pair
+                    ok2, detail2, relay_pid = _spawn_relay(
+                        local_port, eyes_local_port, host0, cand)
+                    if ok2:
+                        _set_phone_state(connect_port=cand,
+                                         relay_local_port=local_port,
+                                         eyes_relay_port=eyes_local_port)
+                        save_state(relay={"pid": relay_pid,
+                                          "port": local_port,
+                                          "eyes_port": eyes_local_port,
+                                          "adopted": False,
+                                          "ts": int(time.time())})
+                        return True, (f"port rediscovered "
+                                      f"{known0}->{cand}; {detail2}")
+                    if "exited" not in detail2:
+                        break  # adb 验活失败=候选不是 adb，换下一候选
+                    tried_from = local_port + 2  # 口竞态被占，试下一对
             return False, (f"relay port {RELAY_LOCAL_PORT} held by pid={pid} "
                            "(not ours) and Sydney port discovery found "
                            "no adb-verified port")
@@ -314,40 +391,28 @@ def ensure_relay():
     pst = load_json(PHONE_STATE, {})
     host = pst.get("phone_ip", "<phone-tailnet-ip>")
     known = pst.get("connect_port") or 43047
-    adb = BASE / "platform-tools" / "adb"
-    subprocess.run([str(adb), "disconnect", f"127.0.0.1:{RELAY_LOCAL_PORT}"],
-                   capture_output=True, timeout=15)
-    cmd = ["ssh", "-i", str(Path.home() / ".ssh/id_ed25519"),
-           "-o", "ControlPath=/tmp/kk-cloud-ssh.sock",
-           "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
-           "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
-           "-L", f"{RELAY_LOCAL_PORT}:{host}:{known}",
-           # eyes too: respawned relay without 15559 left eyesd with
-           # only the dead direct tunnel (2026-12-13)
-           "-L", f"15559:{host}:{EYES_PORT}",
-           "-N", SYDNEY_SSH]
-    try:
-        with RELAY_LOG.open("ab") as lf:
-            proc = subprocess.Popen(cmd, stdout=lf, stderr=lf,
-                                    start_new_session=True)
-    except Exception as e:
-        return False, f"relay spawn fail {type(e).__name__}"
-    for _ in range(15):
-        time.sleep(1)
-        if _relay_listener_pid():
-            break
-        if proc.poll() is not None:
-            return False, f"relay ssh exited rc={proc.returncode}"
-    try:
-        subprocess.run([str(adb), "connect", f"127.0.0.1:{RELAY_LOCAL_PORT}"],
-                       capture_output=True, text=True, timeout=30)
-    except Exception:
-        pass
-    if _adb_relay_ok():
-        save_state(relay={"pid": proc.pid, "port": RELAY_LOCAL_PORT,
+    # 主口对优先（15557 adb + 15559 eyes；eyes 必须同挂，只挂 adb
+    # 会让 eyesd 只剩已断直连，2026-12-13）。eyes 主口被陈旧转发
+    # 占而 adb 主口空闲时，整对改走顺序试口分配，不写死。
+    if not _local_port_listening(EYES_RELAY_PORT):
+        local_port, eyes_local_port = RELAY_LOCAL_PORT, EYES_RELAY_PORT
+    else:
+        pair = alloc_fallback_relay_pair()
+        if pair is None:
+            return False, ("eyes relay port "
+                           f"{EYES_RELAY_PORT} held and no free "
+                           "fallback local port pair")
+        local_port, eyes_local_port = pair
+    ok, detail, relay_pid = _spawn_relay(local_port, eyes_local_port,
+                                         host, known)
+    if ok:
+        _set_phone_state(relay_local_port=local_port,
+                         eyes_relay_port=eyes_local_port)
+        save_state(relay={"pid": relay_pid, "port": local_port,
+                          "eyes_port": eyes_local_port,
                           "adopted": False, "ts": int(time.time())})
-        return True, f"relay up pid={proc.pid} adb ok"
-    return False, "relay listening but adb shell fail"
+        return True, detail
+    return False, detail
 
 
 def check():

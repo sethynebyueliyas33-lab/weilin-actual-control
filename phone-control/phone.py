@@ -49,9 +49,11 @@ LOCAL_CONNECT_PORT = 15555
 LOCAL_PAIR_PORT = 15556
 LOCAL_RELAY_PORT = 15557  # Sydney SSH relay (heal.py), direct-down fallback
 EYES_RELAY_PORT = 15559   # Sydney SSH relay -> phone eyes 27183
-# heal.py may respawn the relay on fallback ports (15560/15561) when
-# 15557 is held by a stale mux forward after a phone port change;
-# it records them in state.json and we honor them (2026-12-13).
+# heal.py may respawn the relay on fallback ports when 15557 is held
+# by a stale mux forward after a phone port change. Fallback ports
+# are allocated by sequential pair probing from 15560 (not a fixed
+# pair — stale forwards occupied 15560/15561 too, 2026-12-13 round
+# two); heal records the chosen pair in state.json and we honor it.
 try:
     with open(STATE_PATH) as _f:
         _st0 = json.load(_f)
@@ -90,6 +92,24 @@ KEYCODES = {
 # encoded small JPEG for video surfaces, batched warm connection,
 # never full-res PNG over the relay (~40s measured).
 SPEED_BUDGET_S = 45.0
+# cmd_shot total budget (2026-12-13 round two): an eyes shot timeout
+# fell through to serial screencap stages with no total guard and
+# took 57s, breaking the 45s hard cap. Shot now runs against one
+# deadline: eyes gets at most SHOT_EYES_TIMEOUT_S, and the screencap
+# fallback only starts if enough budget remains, with each stage
+# timeout cut from the remaining budget. --full is the explicitly
+# slow legacy path, capped by the 45s hard top instead.
+SHOT_BUDGET_S = 20.0
+SHOT_EYES_TIMEOUT_S = 12.0
+SHOT_FALLBACK_MIN_S = 8.0  # below this, fail fast instead of fallback
+
+
+def _shot_deadline(t0, full=False):
+    return t0 + (SPEED_BUDGET_S if full else SHOT_BUDGET_S)
+
+
+def _shot_remaining(deadline, now=None):
+    return deadline - (time.time() if now is None else now)
 
 
 def load_state():
@@ -370,13 +390,13 @@ def cmd_status(st):
     print("battery:\n" + batt.strip())
 
 
-def _eyes_shot(st, out, scale=0.33, quality=65):
+def _eyes_shot(st, out, scale=0.33, quality=65, timeout=SHOT_EYES_TIMEOUT_S):
     """Fast fallback eye: resident agent captures, downscales and
     JPEG-encodes ON DEVICE (scrcpy/minicap lesson: encode at the
     source, ship tens of KB, not MBs). Returns (bytes, w, h)."""
     import base64
     resp = _eyes_rpc(st, {"cmd": "shot", "scale": scale,
-                          "quality": quality}, timeout=12)
+                          "quality": quality}, timeout=timeout)
     if not resp.get("ok"):
         raise RuntimeError(f"eyes shot failed: {resp.get('error')}")
     data = base64.b64decode(resp["jpg64"])
@@ -390,31 +410,78 @@ def cmd_shot(st, out=None, jpg=False, full=False, scale=0.33):
     surfaces return 0 structure elements, that is when this runs).
     Default: eyes agent on-device small JPEG. --full: legacy
     full-res PNG via screencap (measured ~40s on relay — avoid).
-    One rolling file, overwritten, never accumulates."""
+    One rolling file, overwritten, never accumulates.
+
+    Total-budget guard (2026-12-13): one deadline for the whole
+    command (SHOT_BUDGET_S, or the 45s hard top for --full). Eyes
+    timeout is cut from the budget; after an eyes failure the
+    screencap fallback starts only if >= SHOT_FALLBACK_MIN_S
+    remains, and every fallback stage timeout is cut from the
+    remaining budget — no more 57s serial fallback breaking the cap.
+    Failing fast with the elapsed time beats a late screenshot."""
     t0 = time.time()
+    deadline = _shot_deadline(t0, full=full)
     if not full:
         out = out or "/tmp/phone-eye.jpg"
+        eyes_timeout = min(SHOT_EYES_TIMEOUT_S,
+                           max(1.0, _shot_remaining(deadline)
+                               - SHOT_FALLBACK_MIN_S))
         try:
-            n, w, h = _eyes_shot(st, out, scale=float(scale))
+            n, w, h = _eyes_shot(st, out, scale=float(scale),
+                                 timeout=eyes_timeout)
             print(f"shot: {out} {n} bytes {w}x{h} eyes-jpeg "
                   f"{time.time() - t0:.2f}s (rolling file)")
             return
         except Exception as e:
-            print(f"eyes shot unavailable ({e}); screencap fallback")
+            remaining = _shot_remaining(deadline)
+            if remaining < SHOT_FALLBACK_MIN_S:
+                raise RuntimeError(
+                    f"eyes shot unavailable ({e}); only "
+                    f"{remaining:.1f}s of {SHOT_BUDGET_S:.0f}s shot "
+                    f"budget left after {time.time() - t0:.1f}s — "
+                    "not entering screencap fallback (would break "
+                    "the budget); retry or heal the eyes channel")
+            print(f"eyes shot unavailable ({e}); screencap fallback "
+                  f"({remaining:.1f}s budget left)")
     s = ensure_connected(st)
+    remaining = _shot_remaining(deadline)
+    if remaining < SHOT_FALLBACK_MIN_S:
+        raise RuntimeError(
+            f"shot budget exhausted connecting "
+            f"({time.time() - t0:.1f}s elapsed, {remaining:.1f}s "
+            "left) — not entering screencap fallback")
     png = None
     try:
+        # exec-out gets at most 60% of what is left, keeping a
+        # reserve for the file+pull stage if it fails.
         raw = adb("-s", s, "exec-out", "screencap", "-p",
-                  timeout=20, binary=True)
+                  timeout=max(1.0, min(20.0, remaining * 0.6)),
+                  binary=True)
         idx = raw.find(b"\x89PNG")
         if idx >= 0:
             png = raw[idx:]
     except Exception:
         png = None
     if not png:
-        shell(st, "screencap -p /sdcard/muse-eye.png", timeout=20)
+        remaining = _shot_remaining(deadline)
+        if remaining < SHOT_FALLBACK_MIN_S / 2:
+            raise RuntimeError(
+                f"screencap exec-out failed and only "
+                f"{remaining:.1f}s of shot budget left "
+                f"({time.time() - t0:.1f}s elapsed) — aborting "
+                "instead of serial fallback past the budget")
+        # Direct adb on the verified serial, not shell(): shell()
+        # retries once on failure, doubling the stage timeout.
+        adb("-s", s, "shell", "screencap -p /sdcard/muse-eye.png",
+            timeout=max(1.0, remaining * 0.5))
+        remaining = _shot_remaining(deadline)
+        if remaining <= 0:
+            raise RuntimeError(
+                "shot budget exhausted after screencap to file "
+                f"({time.time() - t0:.1f}s elapsed) — aborting pull")
         tmp = "/tmp/phone-eye-pull.png"
-        adb("-s", s, "pull", "/sdcard/muse-eye.png", tmp, timeout=25)
+        adb("-s", s, "pull", "/sdcard/muse-eye.png", tmp,
+            timeout=max(1.0, remaining))
         with open(tmp, "rb") as f:
             png = f.read()
         os.unlink(tmp)

@@ -16,3 +16,6 @@ platform-tools/
 cookies*.json
 .venv/
 venv/
+relay.log
+heal-state.json
+.savepoint/

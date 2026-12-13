@@ -1,6 +1,6 @@
 # 尾麟实际控制
 
-![version](https://img.shields.io/badge/version-v1.1.0-blue) ![license](https://img.shields.io/badge/license-MIT-green)
+![version](https://img.shields.io/badge/version-v1.2.0-blue) ![license](https://img.shields.io/badge/license-MIT-green)
 
 通过 Tailscale（尾麟）组网，让云端 AI Agent 实际控制一台安卓手机（Windows 电脑模块已构建、当前停用为可选模块）：看屏幕、点界面、打字、开应用、发消息。不是远程桌面串流，是结构化控制——界面元素树（UI Automation / UIAutomator）优先，坐标点击兜底，截图只作验证。
 
@@ -8,7 +8,7 @@
 
 ## 分区导航
 
-- `docs/` 实录与设计：[微信 BOT](docs/wechat-bot.md) · [速度](docs/speed.md) · [尾麟接入](docs/tailscale-setup.md) · 平台分支 `docs/platforms/`
+- `docs/` 实录与设计：[微信 BOT](docs/wechat-bot.md) · [速度](docs/speed.md) · [分析/决策闭环](docs/decision-loop.md) · [安卓调试实测 2026-12-13](docs/android-debug-2026-12-13.md) · [尾麟接入](docs/tailscale-setup.md) · 平台分支 `docs/platforms/`
 - `skills/` 可直接装的技能：phone-control / pc-control / wechat-bot / weilin-guard，各一份 SKILL.md
 - `manuals/` 手册：[部署](manuals/deploy.md) · [保活](manuals/keepalive.md) · [故障排查](manuals/troubleshooting.md) · [坐标与触点](manuals/coordinates-touch.md)
 - `pc-control/` `phone-control/` 控制工具本体与源码
@@ -18,15 +18,25 @@
 ```
 weilin-actual-control/
 ├── README.md                  # 本文档：架构、构建实录、错误日志附录
+├── CHANGELOG.md               # 版本变更（当前 v1.2.0）
+├── RELEASE-NOTES-v1.2.0.md    # v1.2.0 发布说明（历版同名文件并存）
 ├── docs/
 │   ├── tailscale-setup.md     # 尾麟下载/登录/批准/验在线全流程
-│   ├── speed.md               # 速度标准（45s 硬顶）/借鉴项目/实测延迟/错误日志
+│   ├── speed.md               # 速度标准（45s 硬顶）/实测延迟/1 秒闭环预算
+│   ├── decision-loop.md       # 分析/决策闭环：三档决策/canvas 上限/策略表
+│   ├── android-debug-2026-12-13.md  # 安卓调试两轮实测+对局实录
 │   ├── wechat-bot.md          # 微信 BOT 窗口：小号即 BOT，iLink 桥接入
 │   └── platforms/
 │       ├── windows.md         # Windows 分支（已实测）
 │       ├── android.md         # 安卓分支（已实测，眼睛已装并开）
 │       ├── iphone.md          # iPhone 分支（能力边界，操控不可行）
 │       └── macos.md           # Mac 分支（设计完成，未实测）
+├── manuals/
+│   ├── deploy.md              # 部署手册
+│   ├── keepalive.md           # 保活手册：核验表/重启链/恢复对比表
+│   ├── troubleshooting.md     # 故障排查（错误/修复成对）
+│   └── coordinates-touch.md   # 坐标与触点：分型/canvas 校准/按压点按
+├── skills/                    # 可直接装的技能（phone/pc/wechat-bot/weilin-guard）
 ├── devices/
 │   └── README.md              # 设备注册表与新设备接入清单
 ├── pc-control/
@@ -37,6 +47,9 @@ weilin-actual-control/
 │   └── SKILL.md               # Agent 操作手册（坑位与规则）
 └── phone-control/
     ├── phone.py               # 安卓控制 CLI，接口与 pc.py 对齐
+    ├── heal.py                # 通道自愈：端口发现/中转分配/眼睛恢复
+    ├── muse-eyes-src/         # 眼睛 APK 源码（APK 二进制不入仓）
+    ├── tests/                 # 离线测试（不碰手机）
     └── SKILL.md               # Agent 操作手册（坑位与规则）
 ```
 
@@ -45,7 +58,7 @@ weilin-actual-control/
 | 分支 | 状态 | 文档 |
 |---|---|---|
 | Windows | 已构建并实测；**当前停用（可选模块，2026-12-12 机主令只控制安卓机）**，常驻 Agent 真机延迟未实测 | [docs/platforms/windows.md](docs/platforms/windows.md) |
-| 安卓 | 已构建并实测；常驻眼睛已装并开，速度第一档 | [docs/platforms/android.md](docs/platforms/android.md) |
+| 安卓 | 已构建并实测；眼睛+ADB 双路、自愈三件套、保活核验、对局实录（v1.2.0） | [docs/platforms/android.md](docs/platforms/android.md) |
 | iPhone | iOS 沙盒禁止远程操控；定位为数据/通知端，不做虚假承诺 | [docs/platforms/iphone.md](docs/platforms/iphone.md) |
 | Mac | 与 Windows 同构的设计完成，未实测，跑通步骤已列明 | [docs/platforms/macos.md](docs/platforms/macos.md) |
 
@@ -57,6 +70,10 @@ weilin-actual-control/
 flowchart LR
     subgraph Cloud["云端 VM（AI Agent 所在）"]
         A["pc.py / phone.py<br/>一条命令一个动作"]
+        H["heal.py + weilin-guard<br/>探活/自愈：端口发现·中转分配·眼睛恢复"]
+    end
+    subgraph Relay["同 tailnet 云端机（中转兜底）"]
+        R["SSH -L 中转<br/>adb + eyes 双转发，本地口顺序试口分配"]
     end
     subgraph Tailnet["Tailscale 私有网"]
         T["加密隧道<br/>仅出站 TCP"]
@@ -67,18 +84,22 @@ flowchart LR
         W["微信 / Steam / Chrome<br/>UIA 元素树"]
     end
     subgraph Phone["安卓手机"]
-        D["无线调试 ADB<br/>配对后免重复配对"]
-        M["微信小号等应用<br/>UIAutomator 元素树"]
+        E["眼睛 APK<br/>无障碍结构 + dispatchGesture 触点"]
+        D["无线调试 ADB<br/>shell + 恢复通道，配对后免重复配对"]
+        M["微信小号等应用 / 游戏 canvas"]
     end
     A --> T --> S --> G --> W
+    A --> T --> E --> M
     A --> T --> D --> M
+    A -.直连断时.-> R --> T
+    H -.探活/自愈.-> A
 ```
 
 设计约束（实测确认，非假设）：
 
 - 云端 VM 的 Tailscale 客户端只能出站 TCP（经运行时代理 CONNECT），不能做出口节点、不接受入站、不托管服务。因此所有通道都是 VM 主动拨出：SSH 到电脑、ADB 到手机。
 - 电脑端 SSH 只对尾麟网段 `100.64.0.0/10` 开放，公网不可达；密钥认证。
-- 手机端 ADB 不支持 HTTP 代理，`phone.py` 内置本地 TCP 转发器，经尾麟隧道中继到手机无线调试端口。
+- 手机端双路：眼睛 APK（结构 + 触点，默认通道）与无线调试 ADB（shell + 恢复）独立探活、互为恢复路——平时 ADB 救眼睛，重启后推演靠眼睛救 ADB（整机重启未实测）。ADB 不支持 HTTP 代理，`phone.py` 内置本地 TCP 转发器；VM 直连断时 heal 经同 tailnet 云端机 SSH -L 中转双路，本地口顺序试口分配避开陈旧转发占用。
 - 控制面与数据面分离：动作是结构化命令（点击坐标 / 元素名 / 文本），回执是结构化结果；截图 PNG 只在需要人眼验证时传输。
 
 ---
@@ -240,17 +261,17 @@ Failure [INSTALL_PARSE_FAILED_NOT_APK: Failed to parse .../base.apk]
 
 ---
 
-## 组件六：「眼睛」——结构化屏幕共享（进行中）
+## 组件六：「眼睛」——结构化屏幕共享（已落地，v1.2.0）
 
 **需求。** 「能不能建个眼睛，不要只通过截图来进行视觉化控制手机？这样感觉很笨，还会产生大量的截图文件，磁盘又满了。」「就是全程视觉结构共享屏幕的那种意思。」
 
 **技术设计。** 视觉主通道从像素切换为结构：
 
 1. **结构层（已具备）**：UIAutomator 元素树——每个元素的文字、描述、类型、边界、可点击性。按文字找按钮、点完等待目标文字出现，全程零截图。单次 dump 实测约 1–3 秒。
-2. **常驻眼睛层（构建中）**：手机内无障碍服务 Agent，界面结构变化事件驱动推送，经尾麟 socket 实时同步到云端；云端维护最新屏幕结构状态，任何命令可即时读取当前界面，无需新鲜 dump。
+2. **常驻眼睛层（已装并开）**：手机内无障碍服务 Agent，结构快照 + watch 缓存 + `dispatchGesture` 触点 + 设备端小截图，经尾麟 socket 同步到云端 eyesd 暖连接；快照 0.13–0.41s、点击 0.44–0.85s（2026-12-13 实测）。
 3. **截图降级为兜底**：仅在结构层失明时使用（游戏、视频、Canvas 类界面）；单个滚动临时文件反复覆盖，不囤积，磁盘占用恒定。
 
-**状态。** 如实标注：结构层命令（uia / tap-text）已随 `phone.py` 交付；常驻眼睛层构建中，完成与实测数字以回填为准，不预支结论。PC 侧同理：UIA 元素树已是主通道，截图只作验证。
+**状态。** 眼睛已并入默认视觉与触点通道；槽位耗尽多次实录、heal 自动恢复兜底，APK v1.2（槽位 8 + SoTimeout 60s）源码入仓、**待机主点安装**。决策层（结构/像素 → 策略表/模型 → 触点）见 `docs/decision-loop.md`；canvas 面 0 元素靠小截图闭环 1.44–3.45s 起，1 秒闭环诚实标注做不到。PC 侧同理：UIA 元素树已是主通道，截图只作验证。
 
 ---
 
@@ -282,6 +303,12 @@ Failure [INSTALL_PARSE_FAILED_NOT_APK: Failed to parse .../base.apk]
 | 手机截图 | 1260×2800，约 172KB | 无线调试 ADB |
 | 手机 UIA dump | 约 1–3 秒 | UIAutomator |
 | 手机工具 mock 测试 | 8/8 通过 | 构建期 |
+| 眼睛结构快照 | 0.13–0.41s | 2026-12-13 第二轮，缓存档 |
+| 眼睛点击落地 | 0.44–0.85s | dispatchGesture，中转线路 |
+| 小截图 415×924 | 1.0–2.6s | 设备端 JPEG |
+| health 全量自检 | 2.45–3.11s | adb+眼睛+电量+前台 |
+| 端口全段扫描发现 | 44.6s | 借道中转机扫临时端口段 |
+| v1.2.0 离线测试 | 12/12 通过 | 分配器/预算守卫，不碰手机 |
 
 ## 附录：错误日志索引
 
@@ -300,6 +327,13 @@ Failure [INSTALL_PARSE_FAILED_NOT_APK: Failed to parse .../base.apk]
 - 国产 ROM 后台启动应用不到前台 → 组件五（待解）
 - `INSTALL_PARSE_FAILED_NOT_APK`（ADBKeyboard 下载地址 404）→ 组件五
 - 应用分身选择框拦截启动 → 组件五
+
+## 已知待办（v1.2.0）
+
+- 眼睛 APK v1.2 待机主点安装（vivo 安装拦截需身份验证）；装上前槽位耗尽靠 heal 自动恢复兜底。
+- 整机重启全链路未实测；开机自举链为推演，见 `manuals/keepalive.md`。
+- `cmd_shot` 总预算守卫真机复测待回填（离线测试已过）；canvas 闭环优化（区域裁剪/设备端判定/开环批量）未做。
+- PC 常驻 Agent 真机速度、Mac 分支仍待补测（见平台分支总览）。
 
 ## 许可
 
