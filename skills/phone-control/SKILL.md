@@ -325,3 +325,48 @@ raw touch needs root (denied), not needed. If a piece won't
 select, change piece or nudge coords — never blind-retry the
 same coordinate. Full record: `manuals/troubleshooting.md`
 touch-injection section.
+
+## Heal / slots / port discovery (2026-12-13)
+
+- **heal.py is the recovery layer**: `check` (dual-route
+  probe: eyes + adb separately, one down != phone down),
+  `relay` (SSH -L via same-tailnet relay host when the VM
+  direct path dies), `eyes_recover` (force-stop eyes +
+  accessibility off->on + snapshot elements>0 verify).
+  Local relay ports are allocated by sequential pair trial
+  from 15560 upward, skipping occupied pairs, writing the
+  winning pair to state; never kill an occupant you did
+  not spawn (exact PID + cmdline check only).
+- **Eyes slot exhaustion**: old APK has 4 connection slots
+  and no SoTimeout; half-open dead connections from relay
+  flaps fill all slots (snapshot cache alive, gesture/ping
+  dead, one 51s stall cost a whole game round). Recover
+  via adb: force-stop + accessibility restart. Root fix is
+  APK v1.2 (slots 8 + SoTimeout 60s), source in repo,
+  install needs the owner's identity verification tap.
+- **Wireless-debugging port discovery**: connect port
+  rotates on reboot/toggle (recorded 37477 -> 39689).
+  heal scans the ephemeral range via the relay host and
+  adb-verifies each candidate (open port != adb); full
+  scan 44.6s, known-port verify 0.9s. Pairing survives;
+  no re-pairing for a port change.
+- **Clash TUN kills both routes**: a TUN-mode proxy app on
+  the phone grabs the tailnet traffic (single VPN slot);
+  adb + eyes die together while the phone is alive.
+  Classify as owner-side VPN preemption, do not blind-retry
+  heal relay, do not report phone offline. Driving rule:
+  no Clash TUN while driving; wireless debugging stays on
+  (adb_wifi_enabled=1, 7-day timeout, wifi_sleep=2,
+  always-on VPN + whitelist) -- the "wireless must not
+  drop" requirement.
+- **Visible touch points (games)**: `show_touches=1` +
+  `pointer_location=1` makes touch dots and the coordinate
+  bar visible on screen for owner verification; read back
+  both values after setting. Cost: the coordinate bar can
+  cover top-of-screen buttons.
+- **heal main-port trap (bug, 2026-12-13)**: if relay main
+  port 15557 is held by our own ssh mux forwarding, heal
+  judged the occupant "not mine" and refused takeover,
+  stalling recovery. Correct path: fall through to the
+  sequential pair allocator and hang a fresh pair instead
+  of stopping at the main port.

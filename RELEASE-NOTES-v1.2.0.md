@@ -69,3 +69,19 @@
 
 详见 `CHANGELOG.md`、`docs/android-debug-2026-12-13.md`、
 `manuals/keepalive.md`、`docs/speed.md`、`docs/decision-loop.md`。
+
+## 下午增量（2026-12-13）
+
+- **金铲铲大橘大利 7 把**：7/6/6/8/8/7，第 7 把 Clash
+  断线名次未确认，前五未达如实。触点圆点可见双开回读、
+  站位/卖子/捡球/卡利息/升人口/合装备/选秀/海克斯
+  逐项落地；输因与下局检查清单入
+  `docs/jinchanchan-2026-12-13.md`。
+- **德玛预设**：十一德玛 13 能量只能未知场（缺卡冲突
+  标注）、棋子表、运营线、瑞兹装备、选秀优先级、
+  没铲转七德玛薇恩。
+- **Clash TUN 事故与 heal bug**：TUN 抢尾麟路由双路断、
+  heal relay 失败分型、15557 被 kk ssh mux 占用判非己
+  不接管定位；无线调试端口 39689、无线不掉要求。
+- **README 补齐**：Windows 恢复常驻代理真机 1.01s、
+  KK/QQ 音乐卡补记、phone SKILL 补 heal/槽位/端口发现。

@@ -2,13 +2,13 @@
 
 ![version](https://img.shields.io/badge/version-v1.2.0-blue) ![license](https://img.shields.io/badge/license-MIT-green)
 
-通过 Tailscale（尾麟）组网，让云端 AI Agent 实际控制一台安卓手机（Windows 电脑模块已构建、当前停用为可选模块）：看屏幕、点界面、打字、开应用、发消息。不是远程桌面串流，是结构化控制——界面元素树（UI Automation / UIAutomator）优先，坐标点击兜底，截图只作验证。
+通过 Tailscale（尾麟）组网，让云端 AI Agent 实际控制一台安卓手机与一台 Windows 电脑（Windows 控制 2026-12-13 已恢复，常驻代理真机实测单命令 windows 1.01s）：看屏幕、点界面、打字、开应用、发消息。不是远程桌面串流，是结构化控制——界面元素树（UI Automation / UIAutomator）优先，坐标点击兜底，截图只作验证。
 
 本仓库记录 2026-12-11 凌晨一夜的完整构建过程。协作模式贯穿全程：**人提出想法和要求，AI 设计并构建技术，实测验证，错误日志与修复一并留档。** 每个组件按同一条链记录：需求 → 技术设计 → 实现 → 错误日志与修复 → 实测验证。
 
 ## 分区导航
 
-- `docs/` 实录与设计：[微信 BOT](docs/wechat-bot.md) · [速度](docs/speed.md) · [分析/决策闭环](docs/decision-loop.md) · [安卓调试实测 2026-12-13](docs/android-debug-2026-12-13.md) · [尾麟接入](docs/tailscale-setup.md) · 平台分支 `docs/platforms/`
+- `docs/` 实录与设计：[微信 BOT](docs/wechat-bot.md) · [速度](docs/speed.md) · [分析/决策闭环](docs/decision-loop.md) · [安卓调试实测 2026-12-13](docs/android-debug-2026-12-13.md) · [金铲铲大橘大利实录 2026-12-13](docs/jinchanchan-2026-12-13.md) · [Windows 控制实录 2026-12-13](docs/windows-control-record-2026-12-13.md) · [尾麟接入](docs/tailscale-setup.md) · 平台分支 `docs/platforms/`
 - `skills/` 可直接装的技能：phone-control / pc-control / wechat-bot / weilin-guard，各一份 SKILL.md
 - `manuals/` 手册：[部署](manuals/deploy.md) · [保活](manuals/keepalive.md) · [故障排查](manuals/troubleshooting.md) · [坐标与触点](manuals/coordinates-touch.md)
 - `pc-control/` `phone-control/` 控制工具本体与源码
@@ -25,6 +25,8 @@ weilin-actual-control/
 │   ├── speed.md               # 速度标准（45s 硬顶）/实测延迟/1 秒闭环预算
 │   ├── decision-loop.md       # 分析/决策闭环：三档决策/canvas 上限/策略表
 │   ├── android-debug-2026-12-13.md  # 安卓调试两轮实测+对局实录
+│   ├── jinchanchan-2026-12-13.md    # 金铲铲大橘大利 7 把实录+德玛预设
+│   ├── windows-control-record-2026-12-13.md # Windows 恢复轮实录
 │   ├── wechat-bot.md          # 微信 BOT 窗口：小号即 BOT，iLink 桥接入
 │   └── platforms/
 │       ├── windows.md         # Windows 分支（已实测）
@@ -57,7 +59,7 @@ weilin-actual-control/
 
 | 分支 | 状态 | 文档 |
 |---|---|---|
-| Windows | 已构建并实测；**当前停用（可选模块，2026-12-12 机主令只控制安卓机）**，常驻 Agent 真机延迟未实测 | [docs/platforms/windows.md](docs/platforms/windows.md) |
+| Windows | 已构建并实测；2026-12-13 机主恢复控制，常驻代理真机落地：ping 0.84s、windows 1.01s、batch5 2.60s、shot 1.98s（同日复验），无控制台窗口 | [docs/platforms/windows.md](docs/platforms/windows.md) |
 | 安卓 | 已构建并实测；眼睛+ADB 双路、自愈三件套、保活核验、对局实录（v1.2.0） | [docs/platforms/android.md](docs/platforms/android.md) |
 | iPhone | iOS 沙盒禁止远程操控；定位为数据/通知端，不做虚假承诺 | [docs/platforms/iphone.md](docs/platforms/iphone.md) |
 | Mac | 与 Windows 同构的设计完成，未实测，跑通步骤已列明 | [docs/platforms/macos.md](docs/platforms/macos.md) |
@@ -211,7 +213,7 @@ SSH 会话里 `timeout /t ... >nul` 直接报错。修复：延时放在本地�
 **实测验证。**
 
 - 工具箱层：截图 2560×1600 PNG、窗口列表、激活微信、微信 UIA 树均实测通过。
-- 常驻 Agent 层：本地 mock Agent 测试全过，单动作墙钟 70–230ms（含 Python 启动），5 动作批量 100ms。**如实标注：这是 mock 数字，不是真机数字。** 构建期间电脑尾麟掉线（约 02:49 起不可达），真机安装与延迟实测待电脑重连后补跑，届时以 `PC_TIMING=1` 输出为准回填本文档。
+- 常驻 Agent 层：构建期本地 mock 单动作 70–230ms、5 动作批量 100ms（mock 数字，不冒充真机）。**真机已补测（2026-12-13 恢复轮，经中转机跳板）**：windows 0.86–0.92s（Agent 侧 41–51ms）、batch5 2.84s、shot 2560×1600 3.0s，旧通道同日 14.7s；同日复验 ping 0.84s、windows 1.01s、batch5 2.60s、shot 1.98s，屏幕无控制台窗口。详见 `docs/windows-control-record-2026-12-13.md` 与 `manuals/troubleshooting.md` 常驻代理一节。
 
 ---
 
@@ -275,6 +277,28 @@ Failure [INSTALL_PARSE_FAILED_NOT_APK: Failed to parse .../base.apk]
 
 ---
 
+## 组件七：云端微信 KK 与 QQ 音乐卡（补记，2026-12-13）
+
+**KK 意图分流。** 云端微信小号（KK）回复链做意图分流：
+轻量媒体（发语音/表情/图/发歌）直接执行、不先发文字
+认领，成功后不补文字说明，失败才一句说差在哪；实质
+聊天走快道/分析分道。版本演进与三层同步（运行时
+STYLE + 风格卡 + hook 提示）见 `docs/wechat-bot.md`
+补记一节。原生功能优先：发歌/视频/文章优先微信原生
+卡片，未验证不声称。
+
+**QQ 音乐卡。** 点歌发歌走 QQ 音乐 API 搜正确版本 +
+微信原生音乐卡，2026-12-13 实测通；微信里发歌只发
+QQ 音乐卡，不发 Spotify 链接（机主群里令）。成功以
+回读消息列表验回为准，不以发送接口返回为准。
+
+**金铲铲实录入口。** 安卓 canvas 对局驱动（触点圆点
+可见、站位拖拽、卖子/捡球/卡利息、海克斯、选秀）与
+7 把战绩、Clash TUN 断通道事故、德玛西亚预设要点，
+见 `docs/jinchanchan-2026-12-13.md`；前五未达如实记。
+
+---
+
 ## 安全说明
 
 - 电脑 SSH：密钥认证，防火墙仅放行尾麟网段 `100.64.0.0/10`，公网不可达；`administrators_authorized_keys` ACL 仅 Administrators 与 SYSTEM。
@@ -297,7 +321,9 @@ Failure [INSTALL_PARSE_FAILED_NOT_APK: Failed to parse .../base.apk]
 | 项目 | 数字 | 条件 |
 |---|---|---|
 | PC 工具箱单动作 | 15–45 秒 | 多次 SSH 往返，尾麟链路 |
-| PC 常驻 Agent 单动作 | 70–230ms 墙钟，5 动作批量 100ms | 本地 mock，真机待补测 |
+| PC 常驻 Agent 单命令 windows | 0.86–1.01s（Agent 侧 41–51ms） | 2026-12-13 真机，经中转机跳板 |
+| PC 常驻 Agent ping / batch5 / shot | 0.84s / 2.60s / 1.98s | 2026-12-13 同日复验，无控制台窗口 |
+| PC 常驻 Agent mock（构建期） | 70–230ms 墙钟，5 动作批量 100ms | 本地 mock，不冒充真机 |
 | PC 截图 | 2560×1600 PNG | DPI 感知开启后 |
 | PC UIA 元素树 | 微信窗口 176 个元素 | 单次读取 |
 | 手机截图 | 1260×2800，约 172KB | 无线调试 ADB |
@@ -333,7 +359,7 @@ Failure [INSTALL_PARSE_FAILED_NOT_APK: Failed to parse .../base.apk]
 - 眼睛 APK v1.2 待机主点安装（vivo 安装拦截需身份验证）；装上前槽位耗尽靠 heal 自动恢复兜底。
 - 整机重启全链路未实测；开机自举链为推演，见 `manuals/keepalive.md`。
 - `cmd_shot` 总预算守卫真机复测待回填（离线测试已过）；canvas 闭环优化（区域裁剪/设备端判定/开环批量）未做。
-- PC 常驻 Agent 真机速度、Mac 分支仍待补测（见平台分支总览）。
+- Mac 分支仍待补测（见平台分支总览）；金铲铲前五未达、第 7 把名次待 Clash 关闭后确认（见 `docs/jinchanchan-2026-12-13.md`）。
 
 ## 许可
 
