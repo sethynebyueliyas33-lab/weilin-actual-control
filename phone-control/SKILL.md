@@ -310,3 +310,18 @@ fact is verified live. PC twin: `~/workspace/tools/pc-control/profile.json`.
 - screencap 多显示警告走 stderr，截图落盘 pull 或 exec-out，
   不让警告污染图片。推图后发媒体扫描广播再进相册选择器。
 - 单驱动铁律不变：跨窗口转派任务回执原窗口，批量逐项报。
+
+**Touch injection default (2026-12-12, root-caused).** adb shell
+`input` injection (tap / same-point swipe press / motionevent
+DOWN-UP) fails mid-session on canvas board layers: menus respond,
+board ignores, no selection dots, move counter unchanged; kill/
+relaunch or cache-clear only revives briefly. Eyes APK
+`dispatchGesture` tap is stable — verified 3 consecutive moves,
+then a full 83-move winning game with zero board-layer failures.
+`phone.py click/tap` therefore default to eyes dispatchGesture
+(~100ms, 0.42–0.55s wall), adb input only as fallback; eyes
+commands must not depend on direct ADB being up. `sendevent`
+raw touch needs root (denied), not needed. If a piece won't
+select, change piece or nudge coords — never blind-retry the
+same coordinate. Full record: `manuals/troubleshooting.md`
+touch-injection section.
