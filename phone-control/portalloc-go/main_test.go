@@ -73,3 +73,42 @@ func TestRealProbeAgainstListener(t *testing.T) {
 		t.Fatalf("port %s closed, probe said occupied", strconv.Itoa(free))
 	}
 }
+
+func TestValidateRange(t *testing.T) {
+	cases := []struct {
+		start, pairs int
+		ok           bool
+	}{
+		{15560, 64, true},
+		{1, 1, true},
+		{65534, 1, true},  // last pair 65534/65535
+		{65535, 1, false}, // would print 65535 65536
+		{0, 1, false},
+		{-1, 1, false}, // would print -1 0
+		{15560, 0, false},
+		{15560, -3, false},
+		{65530, 4, false}, // ends 65537
+		{65528, 4, true},  // ends 65535
+		{2, 32768, false}, // ends past 65535
+		{1, 32768, false}, // 1+2*32767+1 = 65536
+		{1, 32767, true},
+		{15560, 1 << 40, false}, // overflow guard
+	}
+	for _, c := range cases {
+		err := validateRange(c.start, c.pairs)
+		if (err == nil) != c.ok {
+			t.Errorf("validateRange(%d,%d) err=%v, want ok=%v", c.start, c.pairs, err, c.ok)
+		}
+	}
+}
+
+func TestAllocInvalidRangeProbesNothing(t *testing.T) {
+	probed := false
+	probe := func(int) bool { probed = true; return false }
+	if _, _, ok := allocFallbackRelayPair(65535, 1, probe); ok {
+		t.Fatal("want ok=false for invalid range")
+	}
+	if probed {
+		t.Fatal("invalid range must not probe any port")
+	}
+}

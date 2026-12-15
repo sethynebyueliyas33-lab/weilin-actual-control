@@ -42,9 +42,30 @@ func localPortListening(port int) bool {
 	return true
 }
 
+// validateRange rejects ranges that would probe or print ports outside
+// 1..65535. Without it, "portalloc 65535 1" printed "65535 65536" and
+// "portalloc -1 1" printed "-1 0" (dial errors read as free). Overflow
+// safe: pairs is bounded before any multiplication.
+func validateRange(start, pairs int) error {
+	if start < 1 || start > 65534 {
+		return fmt.Errorf("start %d out of range 1..65534", start)
+	}
+	if pairs < 1 || pairs > 32768 {
+		return fmt.Errorf("pairs %d out of range 1..32768", pairs)
+	}
+	if lastEyes := start + 2*(pairs-1) + 1; lastEyes > 65535 {
+		return fmt.Errorf("range %d +%d pairs ends at %d > 65535", start, pairs, lastEyes)
+	}
+	return nil
+}
+
 // allocFallbackRelayPair mirrors heal.py alloc_fallback_relay_pair.
 // probe is injectable for offline tests; nil means the real local probe.
+// Invalid ranges return ok=false without probing anything.
 func allocFallbackRelayPair(start, pairs int, probe func(int) bool) (adbPort, eyesPort int, ok bool) {
+	if validateRange(start, pairs) != nil {
+		return 0, 0, false
+	}
 	if probe == nil {
 		probe = localPortListening
 	}
@@ -75,6 +96,10 @@ func main() {
 			os.Exit(2)
 		}
 		pairs = v
+	}
+	if err := validateRange(start, pairs); err != nil {
+		fmt.Fprintf(os.Stderr, "usage: portalloc [start] [pairs]: %v\n", err)
+		os.Exit(2)
 	}
 	adb, eyes, ok := allocFallbackRelayPair(start, pairs, nil)
 	if !ok {
