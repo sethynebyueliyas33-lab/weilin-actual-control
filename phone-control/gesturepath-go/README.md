@@ -39,7 +39,9 @@ Exit codes: `0` ok, `2` usage error.
 - The wobble phase replicates CPython `random.Random(seed).uniform(0, 6.28)`
   bit-for-bit: MT19937 with `init_by_array` seeding (little-endian
   32-bit chunks of `abs(seed)`) and the 53-bit `random()` construction.
-  Same seed, same path, across both implementations.
+  Same seed, same path, across both implementations. Omitting
+  `--seed` draws entropy per call, matching `phone.py`'s
+  `seed=None`; an explicit `--seed 0` stays deterministic.
 - Script sleep spreading matches Python: per-MOVE device cost 50ms is
   subtracted, remaining time is split between moves, sleeps below 4ms
   are dropped.

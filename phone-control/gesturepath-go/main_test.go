@@ -176,3 +176,16 @@ func TestCLI(t *testing.T) {
 		t.Errorf("empty stdin script returned %d, want 2", c)
 	}
 }
+
+func TestResolveSeed(t *testing.T) {
+	if got := resolveSeed(true, 0); got != 0 {
+		t.Errorf("explicit seed 0 = %d, want 0 (deterministic)", got)
+	}
+	if got := resolveSeed(true, 42); got != 42 {
+		t.Errorf("explicit seed 42 = %d, want 42", got)
+	}
+	a, b := resolveSeed(false, 0), resolveSeed(false, 0)
+	if a == b {
+		t.Errorf("omitted seed drew identical entropy twice: %d", a)
+	}
+}
