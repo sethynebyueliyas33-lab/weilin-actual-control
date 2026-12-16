@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"crypto/rand"
+	"encoding/binary"
 	"flag"
 	"fmt"
 	"io"
@@ -9,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type Point struct {
@@ -114,6 +117,25 @@ func pyRandom(seed int64) float64 {
 
 func pyUniform(seed int64, a, b float64) float64 {
 	return a + (b-a)*pyRandom(seed)
+}
+
+// entropySeed mirrors phone.py's random.Random(None): when --seed is
+// omitted each call varies instead of replaying the seed-0 path.
+func entropySeed() int64 {
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err == nil {
+		return int64(binary.LittleEndian.Uint64(buf[:]))
+	}
+	return time.Now().UnixNano() ^ int64(os.Getpid())<<32
+}
+
+// resolveSeed keeps an explicitly supplied seed (including 0)
+// deterministic and draws entropy only when the flag was omitted.
+func resolveSeed(explicit bool, seed int64) int64 {
+	if explicit {
+		return seed
+	}
+	return entropySeed()
 }
 
 func ease(t float64, kind string) float64 {
@@ -223,10 +245,17 @@ func runWithStderr(args []string, stdin io.Reader, stdout, stderr io.Writer) int
 		easeKind := fs.String("ease", "out", "easing kind")
 		jitter := fs.Float64("jitter", 3.0, "jitter px")
 		points := fs.Int("points", 14, "number of points")
-		seed := fs.Int64("seed", 0, "random seed")
+		seed := fs.Int64("seed", 0, "random seed (omit for entropy, like phone.py seed=None)")
 		if err := fs.Parse(args[5:]); err != nil {
 			return 2
 		}
+		seedSet := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "seed" {
+				seedSet = true
+			}
+		})
+		*seed = resolveSeed(seedSet, *seed)
 		if fs.NArg() != 0 {
 			fmt.Fprintln(stderr, "unexpected trailing arguments")
 			return 2
