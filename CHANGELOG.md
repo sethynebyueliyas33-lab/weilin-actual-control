@@ -2,6 +2,15 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased] - 2026-12-18
+
+- Guard egress flap classification (new-connection down vs tunnel
+  down vs genuine logout), KK login-age keepalive (>=72h warn,
+  trust-invalid immediate QR), 6h full-scan + promise ledger,
+  media-send lessons (caption trim readback, container /tmp 64M
+  compress-first, running != landed), disk guard 68%/70% rule.
+  See `docs/guard-egress-kk-keepalive-2026-12-18.md`.
+
 ## [1.2.0] - 2026-12-13
 
 自愈三件套 + 触点全 dispatch + 保活核验体系 + 决策闭环文档。
