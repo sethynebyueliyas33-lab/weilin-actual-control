@@ -106,7 +106,7 @@ binding，必须重启进程，否则 poll 永远不跑、inbox 永远空。
 - Gewechat 必须同省服务器：<https://toolerific.ai/ai-tools/opensource/alex-oos-ai-wechat-bot>
 - 项目死亡清单（ItChat/Wechaty/wxauto/WeChatFerry/ItChat-UOS/
   PadLocal 最后维护时间）：<https://blog.liuyc.uk/2026/11/05/WeChat-Web-Watcher>
-- wxauto 停维护与微信 4.0 控件树失效、WeChatFerry 锁 3.9.12.51：
+- wxauto 停维护与微信 4.0 控件树失效、WeChatFerry 锁 3.9.12.51（微信版本号，非 IP 地址）：
   <https://yage.ai/share/wechat-uia-platform-feasibility-survey-20260327.html>
 - 企微官方机器人不支持外部个人微信双向对话：
   <https://www.cnblogs.com/taoshihan/p/20356242>

@@ -19,3 +19,5 @@ venv/
 relay.log
 heal-state.json
 .savepoint/
+.agent-token
+token.txt
