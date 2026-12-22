@@ -231,3 +231,32 @@ func TestGestureScriptRejectsBadTotalMs(t *testing.T) {
 		t.Fatalf("script negative total_ms: code=%d want 2 (stderr=%q)", code, stderr.String())
 	}
 }
+
+func TestGesturePathRejectsOutOfRangeCoordJitter(t *testing.T) {
+	for _, c := range [][4]float64{
+		{maxCoord + 1, 0, 10, 10},
+		{0, -maxCoord - 1, 10, 10},
+		{0, 0, 1e308, 10},
+		{0, 0, 10, math.NaN()},
+	} {
+		if _, err := gesturePath(c[0], c[1], c[2], c[3], "out", 3, 14, 0); err == nil {
+			t.Errorf("expected error for coords %v", c)
+		}
+	}
+	for _, j := range []float64{-1, maxCoord + 1, 1e308, math.NaN(), math.Inf(1)} {
+		if _, err := gesturePath(0, 0, 10, 10, "out", j, 14, 0); err == nil {
+			t.Errorf("expected error for jitter %v", j)
+		}
+	}
+	if _, err := gesturePath(-maxCoord, 0, maxCoord, 10, "out", maxCoord, 14, 0); err != nil {
+		t.Errorf("boundary coords/jitter should pass: %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := runWithStderr([]string{"path", "0", "0", "10", "10", "--jitter", "-1"}, strings.NewReader(""), &stdout, &stderr)
+	if code != 2 {
+		t.Fatalf("path negative jitter: code=%d want 2 (stderr=%q)", code, stderr.String())
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("path negative jitter wrote %d bytes, want none", stdout.Len())
+	}
+}

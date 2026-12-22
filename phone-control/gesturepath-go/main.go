@@ -152,7 +152,21 @@ func ease(t float64, kind string) float64 {
 	}
 }
 
+// maxCoord bounds path coordinates and jitter. Real screens are a
+// few thousand px; without a bound, 1e308-scale inputs overflow dx
+// or the wobble to +Inf and the int conversion yields garbage
+// points instead of an error.
+const maxCoord = 100000
+
 func gesturePath(x1, y1, x2, y2 float64, kind string, jitter float64, points int, seed int64) ([]Point, error) {
+	for _, c := range []float64{x1, y1, x2, y2} {
+		if math.IsNaN(c) || math.IsInf(c, 0) || math.Abs(c) > maxCoord {
+			return nil, fmt.Errorf("coordinate %v out of range +/-%d", c, maxCoord)
+		}
+	}
+	if math.IsNaN(jitter) || math.IsInf(jitter, 0) || jitter < 0 || jitter > maxCoord {
+		return nil, fmt.Errorf("jitter %v out of range 0..%d", jitter, maxCoord)
+	}
 	if points < 2 {
 		return nil, fmt.Errorf("points must be >= 2")
 	}
