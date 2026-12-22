@@ -200,3 +200,34 @@ func TestRunScriptRejectsTooManyPoints(t *testing.T) {
 		t.Fatalf("script oversize: stderr=%q want too-many-points", stderr.String())
 	}
 }
+
+func TestGesturePathRejectsTooManyPoints(t *testing.T) {
+	if _, err := gesturePath(0, 0, 10, 10, "out", 3, maxPoints+1, 0); err == nil {
+		t.Errorf("expected error for points > maxPoints")
+	}
+	var stdout, stderr bytes.Buffer
+	code := runWithStderr([]string{"path", "0", "0", "10", "10", "--points", "100001"}, strings.NewReader(""), &stdout, &stderr)
+	if code != 2 {
+		t.Fatalf("path oversize: code=%d want 2 (stderr=%q)", code, stderr.String())
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("path oversize wrote %d bytes, want none", stdout.Len())
+	}
+}
+
+func TestGestureScriptRejectsBadTotalMs(t *testing.T) {
+	pts := []Point{{10, 20}, {100, 120}}
+	for _, bad := range []float64{-1, maxTotalMs + 1, math.NaN(), math.Inf(1)} {
+		if _, err := gestureScript(pts, bad); err == nil {
+			t.Errorf("expected error for total_ms=%v", bad)
+		}
+	}
+	if _, err := gestureScript(pts, maxTotalMs); err != nil {
+		t.Errorf("total_ms=maxTotalMs should pass: %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := runWithStderr([]string{"script", "-5"}, strings.NewReader("1 2\n3 4\n"), &stdout, &stderr)
+	if code != 2 {
+		t.Fatalf("script negative total_ms: code=%d want 2 (stderr=%q)", code, stderr.String())
+	}
+}
