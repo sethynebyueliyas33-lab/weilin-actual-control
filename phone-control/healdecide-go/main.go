@@ -123,7 +123,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			printUsage(stderr)
 			return 2
 		}
-		b, err := io.ReadAll(stdin)
+		b, err := readStdin(stdin)
 		if err != nil {
 			fmt.Fprintf(stderr, "read stdin: %v\n", err)
 			return 2
@@ -182,7 +182,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			printUsage(stderr)
 			return 2
 		}
-		b, err := io.ReadAll(stdin)
+		b, err := readStdin(stdin)
 		if err != nil {
 			fmt.Fprintf(stderr, "read stdin: %v\n", err)
 			return 2
@@ -198,6 +198,22 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		printUsage(stderr)
 		return 2
 	}
+}
+
+// maxInputBytes caps stdin, same 16 MiB limit as nodecompact-go/uianodes-go:
+// these inputs are short command outputs, anything bigger is a runaway
+// producer and must not be buffered whole.
+const maxInputBytes = 16 << 20
+
+func readStdin(stdin io.Reader) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(stdin, maxInputBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxInputBytes {
+		return nil, fmt.Errorf("input too large (limit %d bytes)", maxInputBytes)
+	}
+	return b, nil
 }
 
 func main() {

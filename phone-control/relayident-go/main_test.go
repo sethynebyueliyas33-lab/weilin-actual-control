@@ -284,3 +284,14 @@ func TestRunCLI(t *testing.T) {
 		})
 	}
 }
+
+func TestRunRejectsOversizeStdin(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	big := strings.NewReader(strings.Repeat("x", maxInputBytes+1))
+	if code := run([]string{"pid", "--port", "1080"}, big, &stdout, &stderr); code != 1 {
+		t.Fatalf("pid oversize: code=%d want 1", code)
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("pid oversize: stdout=%q want empty", stdout.String())
+	}
+}

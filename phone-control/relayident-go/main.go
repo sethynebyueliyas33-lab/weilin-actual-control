@@ -14,6 +14,22 @@ const usageText = `Usage:
   relayident is-ours --port N
 `
 
+// maxInputBytes caps stdin, same 16 MiB limit as nodecompact-go/uianodes-go:
+// these inputs are short command outputs, anything bigger is a runaway
+// producer and must not be buffered whole.
+const maxInputBytes = 16 << 20
+
+func readStdin(stdin io.Reader) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(stdin, maxInputBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxInputBytes {
+		return nil, fmt.Errorf("input too large (limit %d bytes)", maxInputBytes)
+	}
+	return b, nil
+}
+
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
@@ -39,7 +55,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	input, err := io.ReadAll(stdin)
+	input, err := readStdin(stdin)
 	if err != nil {
 		return 1
 	}

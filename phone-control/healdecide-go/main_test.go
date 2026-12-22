@@ -216,3 +216,14 @@ func TestCLIReadErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestRunRejectsOversizeStdin(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	big := strings.NewReader(strings.Repeat("x", maxInputBytes+1))
+	if code := run([]string{"sydney"}, big, &stdout, &stderr); code != 2 {
+		t.Fatalf("sydney oversize: code=%d want 2 (stderr=%q)", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "input too large") {
+		t.Fatalf("sydney oversize: stderr=%q want input-too-large", stderr.String())
+	}
+}
