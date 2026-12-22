@@ -189,3 +189,14 @@ func TestResolveSeed(t *testing.T) {
 		t.Errorf("omitted seed drew identical entropy twice: %d", a)
 	}
 }
+
+func TestRunScriptRejectsTooManyPoints(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	big := strings.NewReader(strings.Repeat("1 2\n", maxPoints+1))
+	if code := runWithStderr([]string{"script", "1000"}, big, &stdout, &stderr); code != 2 {
+		t.Fatalf("script oversize: code=%d want 2 (stderr=%q)", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "too many points") {
+		t.Fatalf("script oversize: stderr=%q want too-many-points", stderr.String())
+	}
+}

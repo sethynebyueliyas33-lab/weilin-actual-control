@@ -201,6 +201,10 @@ func gestureScript(points []Point, totalMs float64) (string, error) {
 	return strings.Join(parts, "; "), nil
 }
 
+// maxPoints caps stdin point lines for the script subcommand; a real
+// gesture path is at most a few thousand points.
+const maxPoints = 100000
+
 func run(args []string, stdin io.Reader, stdout io.Writer) int {
 	return runWithStderr(args, stdin, stdout, os.Stderr)
 }
@@ -300,6 +304,10 @@ func runWithStderr(args []string, stdin io.Reader, stdout, stderr io.Writer) int
 			y, err2 := strconv.Atoi(fields[1])
 			if err1 != nil || err2 != nil {
 				fmt.Fprintln(stderr, "invalid point coordinates:", line)
+				return 2
+			}
+			if len(pts) >= maxPoints {
+				fmt.Fprintln(stderr, "too many points (limit", maxPoints, ")")
 				return 2
 			}
 			pts = append(pts, Point{X: x, Y: y})

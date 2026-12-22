@@ -201,3 +201,14 @@ func TestRun(t *testing.T) {
 		})
 	}
 }
+
+func TestRunRejectsOversizeStdin(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	big := strings.NewReader("screen: (3 elements)\n" + strings.Repeat("x", maxInputBytes))
+	if code := run([]string{"0"}, big, &stdout, &stderr); code != 1 {
+		t.Fatalf("oversize: code=%d want 1", code)
+	}
+	if got := strings.TrimSpace(stdout.String()); got != "down" {
+		t.Fatalf("oversize: stdout=%q want down", got)
+	}
+}
