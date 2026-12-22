@@ -73,13 +73,22 @@ func TestPlanBoundaries(t *testing.T) {
 				pullAllowed: false, pullTimeoutS: 1},
 		},
 		{
-			// Clock skew (negative elapsed): remaining exceeds the
-			// budget; every cap still holds.
+			// Clock skew (negative elapsed): remaining is clamped
+			// to the budget, so no stage timeout can exceed the
+			// hard cap (before the clamp, pull got 30s here).
 			name: "normal clock skew", elapsed: -10, full: false,
-			want: plan{budgetS: 20, remainingS: 30, eyesTimeoutS: 12,
-				fallbackAllowed: true, execOutTimeoutS: 18,
-				fileStageAllowed: true, fileTimeoutS: 15,
-				pullAllowed: true, pullTimeoutS: 30},
+			want: plan{budgetS: 20, remainingS: 20, eyesTimeoutS: 12,
+				fallbackAllowed: true, execOutTimeoutS: 12,
+				fileStageAllowed: true, fileTimeoutS: 10,
+				pullAllowed: true, pullTimeoutS: 20},
+		},
+		{
+			// Extreme skew must not produce astronomical timeouts.
+			name: "full extreme clock skew", elapsed: -1e308, full: true,
+			want: plan{budgetS: 45, remainingS: 45, eyesTimeoutS: 12,
+				fallbackAllowed: true, execOutTimeoutS: 20,
+				fileStageAllowed: true, fileTimeoutS: 22.5,
+				pullAllowed: true, pullTimeoutS: 45},
 		},
 		{
 			name: "full fresh", elapsed: 0, full: true,

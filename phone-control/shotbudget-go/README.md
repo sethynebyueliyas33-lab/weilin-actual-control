@@ -63,10 +63,12 @@ formula, so `plan` is a snapshot at one elapsed value: a caller
 wiring this in must recompute with the fresh elapsed time at each
 stage. The formulas are the equivalence claim, not the snapshot.
 
-Deliberate difference: NaN/Inf inputs are usage errors (exit 2);
+Deliberate differences: NaN/Inf inputs are usage errors (exit 2);
 Python would propagate them through the comparisons. Negative
-elapsed (clock skew) is accepted and matches Python: remaining
-exceeds the budget and every cap still holds.
+elapsed (clock skew) is accepted, but remaining is clamped to the
+budget: unclamped, Python's formulas give pull/file timeouts above
+the hard cap (elapsed=-10 → pull 30s on a 20s budget), which is
+what the budget exists to prevent. Elapsed >= 0 is unaffected.
 
 ## Tests
 

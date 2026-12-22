@@ -113,7 +113,12 @@ type plan struct {
 }
 
 func makePlan(elapsed float64, full bool) plan {
-	rem := remaining(deadline(0, full), elapsed)
+	// Clamp remaining to the budget: negative elapsed (clock skew or
+	// bad input) would otherwise inflate it past the hard cap, and
+	// pull/file timeouts derived from it would exceed the budget the
+	// whole plan exists to enforce (elapsed=-10 gave pull=30s on a
+	// 20s budget). Normal elapsed >= 0 is unaffected.
+	rem := math.Min(remaining(deadline(0, full), elapsed), budget(full))
 	return plan{
 		budgetS:          budget(full),
 		remainingS:       rem,
