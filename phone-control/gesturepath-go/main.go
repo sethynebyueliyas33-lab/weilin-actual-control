@@ -156,6 +156,9 @@ func gesturePath(x1, y1, x2, y2 float64, kind string, jitter float64, points int
 	if points < 2 {
 		return nil, fmt.Errorf("points must be >= 2")
 	}
+	if points > maxPoints {
+		return nil, fmt.Errorf("points must be <= %d", maxPoints)
+	}
 	dx := x2 - x1
 	dy := y2 - y1
 	dist := math.Hypot(dx, dy)
@@ -184,6 +187,9 @@ func gestureScript(points []Point, totalMs float64) (string, error) {
 	if n < 1 {
 		return "", fmt.Errorf("at least 1 point required")
 	}
+	if math.IsNaN(totalMs) || math.IsInf(totalMs, 0) || totalMs < 0 || totalMs > maxTotalMs {
+		return "", fmt.Errorf("total_ms must be between 0 and %v", maxTotalMs)
+	}
 	denom := float64(max(1, n-1))
 	sleepS := max(0.0, (totalMs/1000.0-float64(n)*0.05)/denom)
 	var parts []string
@@ -201,9 +207,15 @@ func gestureScript(points []Point, totalMs float64) (string, error) {
 	return strings.Join(parts, "; "), nil
 }
 
-// maxPoints caps stdin point lines for the script subcommand; a real
-// gesture path is at most a few thousand points.
+// maxPoints caps stdin point lines for the script subcommand and the
+// --points flag for path; a real gesture path is at most a few
+// thousand points.
 const maxPoints = 100000
+
+// maxTotalMs caps the script subcommand's total duration; phone.py
+// runs the generated script with a 30s shell timeout, so anything
+// past 10 minutes is a caller bug, not a gesture.
+const maxTotalMs = 600000
 
 func run(args []string, stdin io.Reader, stdout io.Writer) int {
 	return runWithStderr(args, stdin, stdout, os.Stderr)
