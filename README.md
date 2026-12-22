@@ -13,6 +13,19 @@
 - `manuals/` 手册：[部署](manuals/deploy.md) · [保活](manuals/keepalive.md) · [故障排查](manuals/troubleshooting.md) · [坐标与触点](manuals/coordinates-touch.md)
 - `pc-control/` `phone-control/` 控制工具本体与源码
 
+### phone-control Go 判定模块索引（8 个，纯函数移植自 phone.py / heal.py，各带单测）
+
+| 模块 | 职责 | 文档 |
+|---|---|---|
+| `gesturepath-go` | 人手手势路径生成（缓动/轨迹） | [README](phone-control/gesturepath-go/README.md) |
+| `healdecide-go` | 通道自愈判定（子命令与退出码） | [README](phone-control/healdecide-go/README.md) |
+| `nodecompact-go` | 界面节点压缩判定 | [README](phone-control/nodecompact-go/README.md) |
+| `portalloc-go` | 中转端口对分配与监听探测 | [README](phone-control/portalloc-go/README.md) |
+| `relayident-go` | 中转监听进程身份校验 | [README](phone-control/relayident-go/README.md) |
+| `shotbudget-go` | 截图时限/预算判定 | [README](phone-control/shotbudget-go/README.md) |
+| `snapcheck-go` | 界面快照可用性判定 | [README](phone-control/snapcheck-go/README.md) |
+| `uianodes-go` | uiautomator XML 节点解析 | [README](phone-control/uianodes-go/README.md) |
+
 ## 目录结构
 
 ```
