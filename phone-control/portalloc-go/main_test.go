@@ -112,3 +112,33 @@ func TestAllocInvalidRangeProbesNothing(t *testing.T) {
 		t.Fatal("invalid range must not probe any port")
 	}
 }
+
+func TestParseArgs(t *testing.T) {
+	ok := []struct {
+		args        []string
+		start, pair int
+	}{
+		{nil, 15560, 64},
+		{[]string{"15660"}, 15660, 64},
+		{[]string{"15660", "4"}, 15660, 4},
+	}
+	for _, c := range ok {
+		start, pairs, err := parseArgs(c.args)
+		if err != nil || start != c.start || pairs != c.pair {
+			t.Errorf("parseArgs(%v) = %d %d %v, want %d %d nil", c.args, start, pairs, err, c.start, c.pair)
+		}
+	}
+	bad := [][]string{
+		{"15560", "64", "extra"}, // was silently ignored
+		{"15560", "64", "1", "2"},
+		{"abc"},
+		{"15560", "x"},
+		{"65535", "1"},
+		{"-1"},
+	}
+	for _, args := range bad {
+		if _, _, err := parseArgs(args); err == nil {
+			t.Errorf("parseArgs(%v) err=nil, want usage error", args)
+		}
+	}
+}

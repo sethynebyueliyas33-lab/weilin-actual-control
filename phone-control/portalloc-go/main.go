@@ -79,25 +79,38 @@ func allocFallbackRelayPair(start, pairs int, probe func(int) bool) (adbPort, ey
 	return 0, 0, false
 }
 
-func main() {
-	start, pairs := defaultStart, defaultPairs
-	if len(os.Args) > 1 {
-		v, err := strconv.Atoi(os.Args[1])
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "usage: portalloc [start] [pairs]")
-			os.Exit(2)
+// parseArgs parses "[start] [pairs]". Extra arguments are a usage
+// error instead of being silently ignored: "portalloc 15560 64 x"
+// previously probed as if the trailing argument were not there,
+// hiding caller typos (e.g. a swapped flag) behind a plausible pair.
+func parseArgs(args []string) (start, pairs int, err error) {
+	start, pairs = defaultStart, defaultPairs
+	if len(args) > 2 {
+		return 0, 0, fmt.Errorf("too many arguments")
+	}
+	if len(args) > 0 {
+		v, convErr := strconv.Atoi(args[0])
+		if convErr != nil {
+			return 0, 0, convErr
 		}
 		start = v
 	}
-	if len(os.Args) > 2 {
-		v, err := strconv.Atoi(os.Args[2])
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "usage: portalloc [start] [pairs]")
-			os.Exit(2)
+	if len(args) > 1 {
+		v, convErr := strconv.Atoi(args[1])
+		if convErr != nil {
+			return 0, 0, convErr
 		}
 		pairs = v
 	}
 	if err := validateRange(start, pairs); err != nil {
+		return 0, 0, err
+	}
+	return start, pairs, nil
+}
+
+func main() {
+	start, pairs, err := parseArgs(os.Args[1:])
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "usage: portalloc [start] [pairs]: %v\n", err)
 		os.Exit(2)
 	}
