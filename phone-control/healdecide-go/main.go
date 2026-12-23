@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -33,12 +34,30 @@ func sydneyClass(out string) string {
 	return "offline"
 }
 
+// elapsed returns now-last saturated to int64 range. Timestamps come
+// from state files; a corrupt or unit-confused value near the int64
+// extremes would wrap the plain subtraction and flip both verdicts
+// (scan allowed / alert due for a last timestamp far in the future,
+// scan throttled / alert suppressed for one far in the past).
+// Saturation keeps the sign, so future last still throttles and
+// suppresses, and ancient last still allows and is due.
+func elapsed(now, last int64) int64 {
+	d := now - last
+	if now >= last && d < 0 {
+		return math.MaxInt64
+	}
+	if now < last && d > 0 {
+		return math.MinInt64
+	}
+	return d
+}
+
 func scanThrottled(eyesReachable bool, lastScanTS, now int64) bool {
-	return !eyesReachable && (now-lastScanTS) < scanCooldownSec
+	return !eyesReachable && elapsed(now, lastScanTS) < scanCooldownSec
 }
 
 func alertDue(lastAlertTS, now int64) bool {
-	return (now - lastAlertTS) >= alertIntervalSec
+	return elapsed(now, lastAlertTS) >= alertIntervalSec
 }
 
 func adbOK(rc int, out string) bool {

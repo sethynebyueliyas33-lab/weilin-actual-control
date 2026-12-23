@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"math"
 	"strings"
 	"testing"
 )
@@ -83,6 +84,8 @@ func TestScanThrottled(t *testing.T) {
 		{"future_clock_skew_throttled", false, 5000, 4900, true},
 		{"eyes_reachable_recent_never_throttled", true, 1000, 1005, false},
 		{"eyes_reachable_future_never_throttled", true, 5000, 4000, false},
+		{"last_far_future_no_wrap_throttled", false, math.MaxInt64, math.MinInt64, true},
+		{"last_far_past_no_wrap_allowed", false, math.MinInt64, math.MaxInt64, false},
 	}
 
 	for _, tc := range tests {
@@ -106,6 +109,8 @@ func TestAlertDue(t *testing.T) {
 		{"boundary_21600_due", 10000, 31600, true},
 		{"never_alerted_zero_due", 0, 1700000000, true},
 		{"future_last_alert_not_due", 50000, 40000, false},
+		{"last_far_future_no_wrap_not_due", math.MaxInt64, math.MinInt64, false},
+		{"last_far_past_no_wrap_due", math.MinInt64, math.MaxInt64, true},
 	}
 
 	for _, tc := range tests {
