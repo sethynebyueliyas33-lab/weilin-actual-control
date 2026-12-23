@@ -143,3 +143,16 @@ func TestRunExitCodesAndCap(t *testing.T) {
 		t.Fatalf("oversize rc=%d", rc)
 	}
 }
+
+func TestCenterOverflowSafe(t *testing.T) {
+	// Near-int64-max bounds: (a+b)/2 would wrap negative; the exact
+	// midpoint of 9223372036854775806 and ...807 is ...806.
+	in := `<hierarchy><node text="x" bounds="[9223372036854775806,9223372036854775807][9223372036854775807,9223372036854775807]"/></hierarchy>`
+	nodes := mustParse(t, in)
+	if len(nodes) != 1 || nodes[0].Center[0] != 9223372036854775806 || nodes[0].Center[1] != 9223372036854775807 {
+		t.Fatalf("center = %+v", nodes)
+	}
+	if midpoint(0, 1) != 0 || midpoint(1, 2) != 1 || midpoint(3, 4) != 3 {
+		t.Fatalf("midpoint small values wrong")
+	}
+}

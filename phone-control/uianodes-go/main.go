@@ -34,6 +34,14 @@ type node struct {
 // anchored at the start, trailing junk tolerated, no negatives.
 var boundsRe = regexp.MustCompile(`^\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\]`)
 
+// midpoint is (a+b)/2 for non-negative a, b without overflowing:
+// bounds values parse as int64, so a dump carrying near-max values
+// would wrap (a+b) negative and report a negative center where
+// Python's arbitrary-precision // stays exact.
+func midpoint(a, b int64) int64 {
+	return a/2 + b/2 + (a%2+b%2)/2
+}
+
 func parseNodes(data []byte) ([]node, error) {
 	// Python: start = xml.find("<?xml"); if start > 0: xml = xml[start:]
 	// (shell noise before the declaration is skipped; no declaration
@@ -111,7 +119,7 @@ func parseNodes(data []byte) ([]node, error) {
 				Bounds:    []int64{b[0], b[1], b[2], b[3]},
 				// Python // is floor division; bounds are
 				// non-negative here, so Go / matches.
-				Center: []int64{(b[0] + b[2]) / 2, (b[1] + b[3]) / 2},
+				Center: []int64{midpoint(b[0], b[2]), midpoint(b[1], b[3])},
 			})
 		case xml.EndElement:
 			depth--
