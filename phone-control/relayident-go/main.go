@@ -83,17 +83,19 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 }
 
-// parseListenerPID parses `ss -ltnp` output and extracts the PID from the first
-// line containing both "127.0.0.1:<port>" and "pid=".
+// parseListenerPID parses `ss -ltnp` output and extracts the PID from the
+// first line listening on exactly "127.0.0.1:<port>".
 //
-// Note: Substring matching intentionally mirrors the Python reference `in`
-// operator without word-boundary checks; for example, searching for port 15557
-// ("127.0.0.1:15557") will also match a line containing "127.0.0.1:155570".
+// Deliberate hardening over the Python reference's substring `in` check:
+// this PID gates a kill, so the port must be the whole port number (a
+// search for 1555 must not claim the listener on 15557, whose PID would
+// then be killed) and the PID must be positive (pid=0 is not a process;
+// signalling 0 targets the caller's whole process group).
 func parseListenerPID(ssOutput string, port int) (int, bool) {
 	targetAddr := fmt.Sprintf("127.0.0.1:%d", port)
 
 	for _, line := range strings.Split(ssOutput, "\n") {
-		if !strings.Contains(line, targetAddr) {
+		if !hasExactAddr(line, targetAddr) {
 			continue
 		}
 		idx := strings.Index(line, "pid=")
@@ -111,7 +113,7 @@ func parseListenerPID(ssOutput string, port int) (int, bool) {
 		}
 
 		pid, err := strconv.Atoi(rest[:end])
-		if err != nil {
+		if err != nil || pid <= 0 {
 			return 0, false
 		}
 		return pid, true
@@ -120,10 +122,52 @@ func parseListenerPID(ssOutput string, port int) (int, bool) {
 	return 0, false
 }
 
+// hasExactAddr reports whether line contains addr not followed by another
+// digit, so the port in addr is the complete port number.
+func hasExactAddr(line, addr string) bool {
+	for from := 0; ; {
+		i := strings.Index(line[from:], addr)
+		if i < 0 {
+			return false
+		}
+		end := from + i + len(addr)
+		if end == len(line) || line[end] < '0' || line[end] > '9' {
+			return true
+		}
+		from = end
+	}
+}
+
 // isOurRelay reports whether cmdline (with NUL bytes normalized to spaces)
-// belongs to an ssh relay forwarding the given port.
+// belongs to an ssh relay forwarding the given port. Hardened over the
+// Python substring check the same way: some field's program name must be
+// exactly "ssh" (sshd, or ssh as a mere path component, is not our relay)
+// and "<port>:" must not be the tail of a longer port number
+// (215557: is not a forward of 15557).
 func isOurRelay(cmdline string, port int) bool {
 	normalized := strings.ReplaceAll(cmdline, "\x00", " ")
-	portPrefix := fmt.Sprintf("%d:", port)
-	return strings.Contains(normalized, "ssh") && strings.Contains(normalized, portPrefix)
+	if !hasForwardPort(normalized, port) {
+		return false
+	}
+	for _, field := range strings.Fields(normalized) {
+		if field == "ssh" || strings.HasSuffix(field, "/ssh") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasForwardPort(cmdline string, port int) bool {
+	needle := fmt.Sprintf("%d:", port)
+	for from := 0; ; {
+		i := strings.Index(cmdline[from:], needle)
+		if i < 0 {
+			return false
+		}
+		start := from + i
+		if start == 0 || cmdline[start-1] < '0' || cmdline[start-1] > '9' {
+			return true
+		}
+		from = start + len(needle)
+	}
 }
