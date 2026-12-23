@@ -204,6 +204,14 @@ func gestureScript(points []Point, totalMs float64) (string, error) {
 	if math.IsNaN(totalMs) || math.IsInf(totalMs, 0) || totalMs < 0 || totalMs > maxTotalMs {
 		return "", fmt.Errorf("total_ms must be between 0 and %v", maxTotalMs)
 	}
+	// Same coordinate bound as gesturePath: script points arrive on
+	// stdin, so without this the maxCoord cap is bypassable by
+	// feeding points directly instead of generating the path.
+	for _, p := range points {
+		if p.X > maxCoord || p.X < -maxCoord || p.Y > maxCoord || p.Y < -maxCoord {
+			return "", fmt.Errorf("point %d %d out of range +/-%d", p.X, p.Y, maxCoord)
+		}
+	}
 	denom := float64(max(1, n-1))
 	sleepS := max(0.0, (totalMs/1000.0-float64(n)*0.05)/denom)
 	var parts []string
@@ -248,7 +256,7 @@ func runWithStderr(args []string, stdin io.Reader, stdout, stderr io.Writer) int
 			return 2
 		}
 		t, err := strconv.ParseFloat(args[1], 64)
-		if err != nil || math.IsNaN(t) || math.IsInf(t, 0) {
+		if err != nil || math.IsNaN(t) || math.IsInf(t, 0) || t < 0 || t > 1 {
 			fmt.Fprintln(stderr, "invalid t:", args[1])
 			return 2
 		}

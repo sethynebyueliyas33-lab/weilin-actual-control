@@ -260,3 +260,31 @@ func TestGesturePathRejectsOutOfRangeCoordJitter(t *testing.T) {
 		t.Errorf("path negative jitter wrote %d bytes, want none", stdout.Len())
 	}
 }
+
+func TestScriptRejectsOutOfRangeCoords(t *testing.T) {
+	// path caps coordinates at maxCoord; script must too, or a caller
+	// bypasses the bound by feeding points on stdin instead.
+	for _, in := range []string{"100001 0\n0 0\n", "0 -100001\n0 0\n"} {
+		var stdout, stderr bytes.Buffer
+		if code := runWithStderr([]string{"script", "1000"}, strings.NewReader(in), &stdout, &stderr); code != 2 {
+			t.Errorf("script coords %q: code=%d want 2 (stdout=%q)", in, code, stdout.String())
+		}
+	}
+	if _, err := gestureScript([]Point{{maxCoord + 1, 0}}, 1000); err == nil {
+		t.Errorf("expected error for point past maxCoord")
+	}
+	if _, err := gestureScript([]Point{{-maxCoord, maxCoord}}, 1000); err != nil {
+		t.Errorf("boundary point should pass: %v", err)
+	}
+}
+
+func TestEaseCLIRejectsTOutOfRange(t *testing.T) {
+	// Easing is only defined on [0,1]; outside it the polynomials
+	// extrapolate to nonsense (inout at t=2 gives -4).
+	for _, arg := range []string{"-0.5", "1.5", "2"} {
+		var stdout, stderr bytes.Buffer
+		if code := runWithStderr([]string{"ease", arg, "inout"}, strings.NewReader(""), &stdout, &stderr); code != 2 {
+			t.Errorf("ease t=%s: code=%d want 2 (stdout=%q)", arg, code, stdout.String())
+		}
+	}
+}
