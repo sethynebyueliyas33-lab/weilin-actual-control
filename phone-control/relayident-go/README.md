@@ -22,6 +22,10 @@ tr '\0' ' ' < /proc/<pid>/cmdline | relayident is-ours --port 15557
                                             # prints yes/no, exit 0/1
 ```
 
-Substring semantics intentionally mirror the Python `in` checks exactly
-(no word-boundary cleverness). heal.py stays Python for now; wire this in
+Semantics mirror the Python checks, with one deliberate hardening: this
+PID gates a kill, so the port must match exactly (searching 1555 must
+not claim the listener on 15557), the PID must be positive (pid=0
+would signal the caller's process group), the program name must be
+exactly `ssh` (not sshd or an `ssh` path component), and `<port>:`
+must not be the tail of a longer port number. heal.py stays Python for now; wire this in
 only after a side-by-side check against the live relay, same as portalloc.
