@@ -9,13 +9,25 @@ import (
 	"strings"
 )
 
-var elemRe = regexp.MustCompile(`\((\d+) elements`)
+// The producer (phone.py _print_snapshot) prints
+// "screen: <package>/<activity> (N elements, <age>s old)". Require the
+// separator after "elements" so "(42 elementsXYZ" cannot pass, and
+// reject a missing package: snap.get('package') prints as the literal
+// "None" (or empty) on a wedged snapshot, which must read as down even
+// when a stale node count is >0 -- the 2026-12-13 miss this gate exists
+// for. heal.py's inline check does not reject None yet; this is a
+// deliberate hardening divergence, same shape as earlier components.
+var elemRe = regexp.MustCompile(`\((\d+) elements[,)]`)
 
 func snapshotOK(rc int, first string) bool {
 	if rc != 0 {
 		return false
 	}
 	if !strings.HasPrefix(first, "screen:") {
+		return false
+	}
+	if strings.HasPrefix(first, "screen: None/") ||
+		strings.HasPrefix(first, "screen: /") {
 		return false
 	}
 	m := elemRe.FindStringSubmatch(first)

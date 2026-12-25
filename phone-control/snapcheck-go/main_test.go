@@ -212,3 +212,19 @@ func TestRunRejectsOversizeStdin(t *testing.T) {
 		t.Fatalf("oversize: stdout=%q want down", got)
 	}
 }
+
+func TestSnapshotOKRejectsMissingPackage(t *testing.T) {
+	for _, first := range []string{
+		"screen: None/None (42 elements, 1.0s old)",
+		"screen: None/.MainActivity (42 elements, 1.0s old)",
+		"screen: /.MainActivity (42 elements, 1.0s old)",
+		"screen: com.example/.MainActivity (42 elementsXYZ, 1.0s old)",
+	} {
+		if snapshotOK(0, first) {
+			t.Errorf("snapshotOK(0, %q) = true, want false", first)
+		}
+	}
+	if !snapshotOK(0, "screen: com.example/.MainActivity (42 elements, 1.0s old)") {
+		t.Errorf("real producer line rejected")
+	}
+}
