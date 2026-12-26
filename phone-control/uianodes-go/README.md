@@ -47,7 +47,8 @@ would crash or read unbounded input): stdin capped at 16 MiB;
 expand internal entities the way ElementTree does, so accepting it
 would silently diverge); bounds values beyond int64 rejected instead
 of Python's arbitrary precision; non-whitespace text outside the
-root rejected, as ElementTree does.
+root rejected, as ElementTree does; duplicate attributes rejected,
+as ElementTree does (Go's decoder would silently keep the last).
 
 ## Tests
 

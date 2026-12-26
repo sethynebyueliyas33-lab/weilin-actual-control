@@ -77,6 +77,19 @@ func parseNodes(data []byte) ([]node, error) {
 				seenRoot = true
 			}
 			depth++
+			// ElementTree rejects duplicate attributes anywhere in
+			// the document; Go's decoder silently keeps the last
+			// one, so a dump with text="a" text="b" would report
+			// "b" where Python refuses the dump outright. Mirror
+			// the rejection instead of guessing which value wins.
+			seenAttr := map[string]bool{}
+			for _, a := range t.Attr {
+				k := a.Name.Space + "\x00" + a.Name.Local
+				if seenAttr[k] {
+					return nil, fmt.Errorf("duplicate attribute %q on <%s>", a.Name.Local, t.Name.Local)
+				}
+				seenAttr[k] = true
+			}
 			// Python root.iter("node") is document order and
 			// includes the root itself when it is a <node>.
 			// Namespaced tags do not match "node" in

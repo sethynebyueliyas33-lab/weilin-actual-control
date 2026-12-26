@@ -121,6 +121,10 @@ func TestRejects(t *testing.T) {
 		`<hierarchy/>trailing`,
 		`<!DOCTYPE hierarchy [<!ENTITY x "y">]><hierarchy/>`,
 		`<hierarchy><node bounds="[99999999999999999999,0][4,4]"/></hierarchy>`,
+		// Duplicate attributes: ElementTree rejects the dump;
+		// last-wins would silently report the second text.
+		`<hierarchy><node text="a" text="b" bounds="[0,0][4,4]"/></hierarchy>`,
+		`<hierarchy rotation="0" rotation="1"><node bounds="[0,0][4,4]"/></hierarchy>`,
 	}
 	for _, in := range bad {
 		if _, err := parseNodes([]byte(in)); err == nil {
