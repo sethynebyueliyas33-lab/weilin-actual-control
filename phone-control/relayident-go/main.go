@@ -140,21 +140,23 @@ func hasExactAddr(line, addr string) bool {
 
 // isOurRelay reports whether cmdline (with NUL bytes normalized to spaces)
 // belongs to an ssh relay forwarding the given port. Hardened over the
-// Python substring check the same way: some field's program name must be
+// Python substring check the same way: argv[0]'s program name must be
 // exactly "ssh" (sshd, or ssh as a mere path component, is not our relay)
 // and "<port>:" must not be the tail of a longer port number
-// (215557: is not a forward of 15557).
+// (215557: is not a forward of 15557). Only argv[0] counts: this gates a
+// kill, and "ssh" as a later argument (python3 relay.py ssh -L
+// 15557:...) does not make that process our ssh relay.
 func isOurRelay(cmdline string, port int) bool {
 	normalized := strings.ReplaceAll(cmdline, "\x00", " ")
 	if !hasForwardPort(normalized, port) {
 		return false
 	}
-	for _, field := range strings.Fields(normalized) {
-		if field == "ssh" || strings.HasSuffix(field, "/ssh") {
-			return true
-		}
+	fields := strings.Fields(normalized)
+	if len(fields) == 0 {
+		return false
 	}
-	return false
+	argv0 := fields[0]
+	return argv0 == "ssh" || strings.HasSuffix(argv0, "/ssh")
 }
 
 func hasForwardPort(cmdline string, port int) bool {

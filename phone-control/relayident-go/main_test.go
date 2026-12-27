@@ -182,6 +182,20 @@ func TestIsOurRelay(t *testing.T) {
 			port:    15557,
 			want:    false,
 		},
+		{
+			// ssh as a later argument does not make another
+			// program our relay; only argv[0] is the program.
+			name:    "ssh as an argument is not the program",
+			cmdline: "python3\x00relay.py\x00ssh\x00-L\x0015557:localhost:80\x00",
+			port:    15557,
+			want:    false,
+		},
+		{
+			name:    "bare ssh argv0",
+			cmdline: "ssh\x00-N\x00-L\x0015557:localhost:80\x00user@host\x00",
+			port:    15557,
+			want:    true,
+		},
 	}
 
 	for _, tc := range tests {
