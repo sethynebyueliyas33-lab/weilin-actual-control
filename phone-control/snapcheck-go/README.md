@@ -17,7 +17,10 @@ dead client slots. Only a `screen:` line with >0 elements counts, and
 (not yet in heal.py) a missing package -- printed as the literal
 `None/...` or `/...` by `phone.py` -- reads as down even with a stale
 >0 count; the count must also be followed by `,` or `)` as the producer
-prints it, so `(42 elementsXYZ` cannot pass. It is
+prints it, so `(42 elementsXYZ` cannot pass. Whitespace after the
+colon is normalized before the missing-package check, so
+`screen:None/...`, extra spaces or a tab cannot dodge that gate by
+spacing alone. It is
 the next separable pure component after `portalloc-go` and
 `relayident-go`: no device contact, no network, stdin in, verdict out.
 

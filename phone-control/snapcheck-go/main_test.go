@@ -219,6 +219,14 @@ func TestSnapshotOKRejectsMissingPackage(t *testing.T) {
 		"screen: None/.MainActivity (42 elements, 1.0s old)",
 		"screen: /.MainActivity (42 elements, 1.0s old)",
 		"screen: com.example/.MainActivity (42 elementsXYZ, 1.0s old)",
+		// Whitespace variants must not dodge the missing-package
+		// gate: no space, extra spaces and a tab after the colon
+		// all read as the same wedged None package.
+		"screen:None/.MainActivity (42 elements, 1.0s old)",
+		"screen:  None/.MainActivity (42 elements, 1.0s old)",
+		"screen:\tNone/.MainActivity (42 elements, 1.0s old)",
+		"screen:   /.MainActivity (42 elements, 1.0s old)",
+		"screen: None (42 elements, 1.0s old)",
 	} {
 		if snapshotOK(0, first) {
 			t.Errorf("snapshotOK(0, %q) = true, want false", first)

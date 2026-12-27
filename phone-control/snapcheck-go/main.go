@@ -26,8 +26,14 @@ func snapshotOK(rc int, first string) bool {
 	if !strings.HasPrefix(first, "screen:") {
 		return false
 	}
-	if strings.HasPrefix(first, "screen: None/") ||
-		strings.HasPrefix(first, "screen: /") {
+	// Normalize whitespace after the colon before the missing-package
+	// check: "screen:None/...", "screen:  None/..." and a tab variant
+	// are the same wedged snapshot and must not dodge the gate by
+	// spacing alone. A bare "None" with no activity is missing too.
+	rest := strings.TrimLeft(first[len("screen:"):], " \t")
+	if rest == "None" || strings.HasPrefix(rest, "None/") ||
+		strings.HasPrefix(rest, "None ") || strings.HasPrefix(rest, "None(") ||
+		strings.HasPrefix(rest, "/") {
 		return false
 	}
 	m := elemRe.FindStringSubmatch(first)
